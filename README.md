@@ -44,6 +44,15 @@ The web UI (CloudCLI, port 3001) listens on the machine itself unless you
 answer `lan` at deploy. Reach it from your PC with
 `ssh -L 3001:localhost:3001 <user>@<ip>` and open `http://localhost:3001`.
 
+## Editing the Raspberry Pi deployers
+
+The Pi 4 and Pi 5 deployers are built from one source,
+`src/raspberry-pi-deployer.sh`, so a fix made there reaches both. Lines for
+one board only sit between `#@pi4` or `#@pi5` and `#@end`. Edit the source,
+then run `bash build.sh` and commit the source and both deployers;
+`bash build.sh --check` (also run by CI) fails if they differ. The published
+deployers stay single files, so downloading one still works as above.
+
 ## Uninstalling
 
 Run the same script with `--uninstall`, for example
