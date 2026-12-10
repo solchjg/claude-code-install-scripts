@@ -9,5 +9,5 @@ jobs:
       - uses: actions/checkout@v4
       - name: Pi deployers are built from src/
         run: bash build.sh --check
-      - name: Shell syntax
-        run: for f in *.sh src/*.sh; do bash -n "$f"; done
+      - name: Shell syntax of the published scripts
+        run: for f in *.sh; do bash -n "$f"; done   # src/ holds both boards at once, so it is not one valid script
