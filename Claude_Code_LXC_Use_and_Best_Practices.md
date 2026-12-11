@@ -109,7 +109,7 @@ For more privacy, reserve the topic with an ntfy.sh account or run your own serv
 Treat Claude like a fast, capable colleague with shell access. Give it clear goals and a way to check its work, and review what it changes.
 
 - **Use git for everything.** Commit before a big task, so a bad change is one `git reset` away. Read diffs before you push.
-- **Plan first on big tasks.** Press Shift+Tab for plan mode, or use `/superpowers:brainstorm` and then `/superpowers:write-plan`.
+- **Plan first on big tasks.** Press Shift+Tab for plan mode, or use `/superpowers:brainstorming` and then `/superpowers:writing-plans`.
 - **Give it a way to verify.** Tests, a build command, or the webapp-testing skill for UIs let Claude check itself.
 - **Keep secrets out of reach.** Put credentials in `.env` files or a `secrets/` folder; the deny rules stop Claude reading those, `*.pem`, everything in ~/.ssh, and the gh, git and npm credential files. Never paste a token into the chat.
 - **Write down project rules.** Add a CLAUDE.md to each project (build, test and style commands); keep the shared /project/CLAUDE.md short.

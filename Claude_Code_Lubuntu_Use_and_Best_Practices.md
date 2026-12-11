@@ -74,7 +74,7 @@ Log in as your user, `cd` into a project under /project, and run `claude` there.
 
 ## Maintenance
 
-Updates run on their own every Sunday at 4 AM local time; you only step in when the health check fails.
+Updates run on their own every Sunday at 4 AM local time (or at the next boot, if the machine was off then); you only step in when the health check fails.
 
 When an update or health check hits a WARN or FAIL, an entry is appended to `Agentic-Errors.txt` on your desktop (your home folder if there is no desktop). Each entry has the time, the step that failed and the last 40 lines of the log. If the file is there, something needs a look; if it isn't, every run since you last deleted it was clean. Entries older than 90 days are trimmed and the file is capped at 256 KB. Delete it once you've dealt with the problems.
 
@@ -115,7 +115,7 @@ For more privacy, reserve the topic with an ntfy.sh account or run your own serv
 Treat Claude like a fast, capable colleague with shell access. Give it clear goals and a way to check its work, and review what it changes.
 
 - **Use git for everything.** Commit before a big task, so a bad change is one `git reset` away. Read diffs before you push.
-- **Plan first on big tasks.** Press Shift+Tab for plan mode, or use `/superpowers:brainstorm` and then `/superpowers:write-plan`.
+- **Plan first on big tasks.** Press Shift+Tab for plan mode, or use `/superpowers:brainstorming` and then `/superpowers:writing-plans`.
 - **Give it a way to verify.** Tests, a build command, or the webapp-testing skill for UIs let Claude check itself.
 - **Keep secrets out of reach.** Put credentials in `.env` files or a `secrets/` folder; the deny rules stop Claude reading those, `*.pem`, everything in ~/.ssh, and the gh, git and npm credential files. Never paste a token into the chat.
 - **Write down project rules.** Add a CLAUDE.md to each project (build, test and style commands); keep the shared /project/CLAUDE.md short.
@@ -173,7 +173,7 @@ Start with Agentic-Errors.txt on your desktop if it exists, then `sudo agentic-d
 | Cowork: "doesn't have permission to use virtualization" | Log out and back in, or reboot, so the `kvm` group applies. Check with `id -nG`. |
 | Cowork: "requires the vhost_vsock kernel module" | `sudo modprobe vhost_vsock`, then restart the app. The script already loads it on every boot. |
 | Cowork: "requires QEMU" | `sudo apt install qemu-system-x86 ovmf virtiofsd`, then restart the app. |
-| Claude Desktop forgets your sign-in | The desktop keyring is locked or missing: `sudo apt install gnome-keyring libpam-gnome-keyring`, then log out and in. If you changed your password in the script, the keyring may ask for the old one once. |
+| Claude Desktop forgets your sign-in | The desktop keyring is locked or missing: `sudo apt install gnome-keyring libpam-gnome-keyring`, then log out and in. If you changed your password in the script, the keyring may ask for the old one once. On Kubuntu (KDE Plasma) it's the other way round: KDE Wallet is the keyring, and GNOME Keyring conflicts with it, so `sudo apt remove gnome-keyring libpam-gnome-keyring`, then log out and in. |
 | `claude: not run as root` | Expected. Use `su - <user>`, then `claude`. |
 | `claude: command not found` as the user | Run `sudo agentic-setup-user`. |
 | Web UI won't open | It's local only unless you chose LAN: use the SSH tunnel above. If the tunnel doesn't work either, check `journalctl -u cloudcli -n 50`, then `sudo agentic-update` (it rebuilds native modules). |

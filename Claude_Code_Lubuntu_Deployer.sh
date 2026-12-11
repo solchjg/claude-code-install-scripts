@@ -73,7 +73,8 @@
 #
 # Tools left on the machine:
 #   agentic-setup-user  set up / repair the Claude user's install (re-runnable)
-#   agentic-update      weekly coordinated update (cron, Sunday 4 AM local time)
+#   agentic-update      weekly coordinated update (systemd timer, Sunday 4 AM local time;
+#                       run at the next boot if the machine was off)
 #   agentic-doctor      health check (incl. Cowork's virtualization requirements)
 #   agentic-errorlog    copies update/health WARN/FAIL lines to Agentic-Errors.txt
 #                       (+ optional ntfy push, set in /etc/agentic/ntfy.conf)
@@ -980,7 +981,7 @@ grep -q '^PLAYWRIGHT_BROWSERS_PATH=' /etc/environment || echo 'PLAYWRIGHT_BROWSE
 
 echo ">>> Installing Node.js (latest LTS via NodeSource)..."
 # setup_lts.x tracks the current LTS line, so fresh deploys get the newest
-# *safe* Node automatically (Node 24 today; it rolls to the next LTS on its own
+# *safe* Node automatically (Node 26 today; it rolls to the next LTS on its own
 # when one lands — no script edit needed). We deliberately track LTS, not the
 # odd/Current line (short-lived, not recommended here). apt upgrades keep it
 # patched within the line; a major-version jump stays a deliberate rebuild
@@ -996,7 +997,11 @@ if command -v node >/dev/null 2>&1 && ls /etc/apt/sources.list.d/nodesource.* >/
   echo "    Node.js already installed from NodeSource; skipping repo setup"
 else
   NODE_FRESH=yes
-  curl -fsSL https://deb.nodesource.com/setup_lts.x | bash -
+  # Downloaded first: piped straight into bash, a failed download would run an
+# empty script, "succeed", and leave Ubuntu's own nodejs (without npm).
+NS_SETUP="$(curl -fsSL https://deb.nodesource.com/setup_lts.x)"
+[ -n "$NS_SETUP" ] || { echo "[ERROR] could not download NodeSource's setup script"; exit 1; }
+bash -c "$NS_SETUP"
   apt-get install -y -qq nodejs
 fi
 # Quiet flags reused for every provisioning npm install: drop the funding/audit
@@ -1138,8 +1143,9 @@ mkdir -p /usr/local/share/agentic/skills
 #     prefix match, so "mkfs*" also catches mkfs.ext4 & friends. ("cmd:*" is an
 #     accepted alias for "cmd *".) Deny rules don't follow a binary by full path
 #     or through `sh -c`; they're a floor, not a sandbox.
-# DISABLE_AUTOUPDATER stops Claude's background auto-updater only; we update
-# deliberately via `claude update` in agentic-update, which still works.
+# DISABLE_AUTOUPDATER stops Claude's background auto-updater, and with it
+# plugin auto-updates; we update both deliberately in agentic-update
+# (`claude update`, then `claude plugin update`), which still work.
 cat > /usr/local/share/agentic/claude-settings.json << 'SETTINGS'
 {
   "$schema": "https://json.schemastore.org/claude-code-settings.json",
@@ -1229,10 +1235,15 @@ echo ">>> Staging webapp-testing skill (from anthropics/skills)..."
 # Cloned into a fresh private temp dir (a fixed /tmp path could already exist,
 # left over or made by someone else, and stop a re-run).
 SKILLS_TMP="$(mktemp -d)"
-git clone --depth 1 --filter=blob:none --sparse https://github.com/anthropics/skills.git "$SKILLS_TMP/skills"
-cd "$SKILLS_TMP/skills" && git sparse-checkout set skills/webapp-testing
-rm -rf /usr/local/share/agentic/skills/webapp-testing
-cp -r "$SKILLS_TMP/skills/skills/webapp-testing" /usr/local/share/agentic/skills/webapp-testing
+# Optional: a failed download warns and leaves any earlier copy in place.
+if git clone -q --depth 1 --filter=blob:none --sparse https://github.com/anthropics/skills.git "$SKILLS_TMP/skills" \
+   && git -C "$SKILLS_TMP/skills" sparse-checkout set skills/webapp-testing \
+   && [ -d "$SKILLS_TMP/skills/skills/webapp-testing" ]; then
+  rm -rf /usr/local/share/agentic/skills/webapp-testing
+  cp -r "$SKILLS_TMP/skills/skills/webapp-testing" /usr/local/share/agentic/skills/webapp-testing
+else
+  echo "    [WARN] could not download the webapp-testing skill; skipped"
+fi
 chmod -R a+rX /usr/local/share/agentic
 cd /
 rm -rf "$SKILLS_TMP"
@@ -1318,7 +1329,7 @@ cat > "$CLAUDEMD_TMP" << 'CLAUDEMD'
 - **Web UI**: CloudCLI UI (claudecodeui) on port 3001 — chat, file explorer/editor, git, shell
   (runs as __PRIMARY__)
 - **Claude Desktop** (if installed): the Linux desktop app (Chat, Code and
-  Cowork) on this machine's LXQt desktop, signed in as __PRIMARY__; updated by
+  Cowork) on this machine's desktop, signed in as __PRIMARY__; updated by
   apt. Cowork runs its tasks in a QEMU/KVM VM that the app manages itself —
   don't start, stop or edit QEMU processes or VM images yourself
 - **GitHub CLI**: `gh` (sign in once with `gh auth login`; used for PRs and issues)
@@ -1382,9 +1393,9 @@ to confirm what's active.
 - **typescript-lsp / pyright-lsp / gopls-lsp / rust-analyzer-lsp / clangd-lsp**:
   real-time diagnostics + navigation (backed by the language servers on PATH)
 - **superpowers**: Development workflow framework — brainstorm → plan → implement with TDD
-  - /superpowers:brainstorm — Refine ideas before coding
-  - /superpowers:write-plan — Create implementation plans
-  - /superpowers:execute-plan — Execute plans in batches via subagents
+  - /superpowers:brainstorming — Refine ideas before coding
+  - /superpowers:writing-plans — Create implementation plans
+  - /superpowers:executing-plans — Execute plans in batches via subagents
   - Auto-activating skills: test-driven-development, systematic-debugging, verification-before-completion
 - **elements-of-style**: Writing-style guidance for prose, docs, and commit messages
 - **webapp-testing** (local skill, not a marketplace plugin): Playwright-based
@@ -1393,6 +1404,12 @@ CLAUDEMD
 sed -i -e "s/__USERS__/${AGENTIC_USERS}/" -e "s/__PRIMARY__/${AGENTIC_PRIMARY}/g" \
        -e "s|__OS__|${AGENTIC_OS}|" -e "s|__TZ__|${AGENTIC_TZ}|" "$CLAUDEMD_TMP"
 chmod 644 "$CLAUDEMD_TMP"
+# A re-run regenerates it; if it was edited since, the old copy is kept beside it.
+if [ -f /project/CLAUDE.md ] && ! cmp -s "$CLAUDEMD_TMP" /project/CLAUDE.md; then
+  CLAUDEMD_BAK="/project/CLAUDE.md.bak-$(date +%Y%m%d-%H%M%S)"
+  (cd / && runuser -u "$AGENTIC_PRIMARY" -- cp -p /project/CLAUDE.md "$CLAUDEMD_BAK") \
+    && echo "    [WARN] /project/CLAUDE.md changed since the last run; your copy is saved as $CLAUDEMD_BAK"
+fi
 (cd / && runuser -u "$AGENTIC_PRIMARY" -- install -m 644 "$CLAUDEMD_TMP" /project/CLAUDE.md)
 rm -f "$CLAUDEMD_TMP"
 # Hand back anything under /project an older run created as root (chown -R
@@ -1466,8 +1483,8 @@ alias ...="cd ../.."
 alias gs="git status"
 alias gl="git log --oneline -20"
 
-# Always start in /project
-cd /project 2>/dev/null || true
+# Start in /project, unless the terminal was opened in a particular folder
+[ "$PWD" != "$HOME" ] || cd /project 2>/dev/null || true
 BASHRC
 grep -q '── Claude Code Lubuntu ──' /root/.bashrc 2>/dev/null \
   || cat /usr/local/share/agentic/bashrc >> /root/.bashrc
@@ -1479,8 +1496,10 @@ echo ">>> Setting up Git defaults..."
 git config --global init.defaultBranch main
 git config --global core.editor nano
 git config --global pull.rebase false
-git config --system --add safe.directory /project
-git config --system --add safe.directory '/project/*'
+git config --system --get-all safe.directory 2>/dev/null | grep -qxF /project \
+  || git config --system --add safe.directory /project
+git config --system --get-all safe.directory 2>/dev/null | grep -qxF '/project/*' \
+  || git config --system --add safe.directory '/project/*'
 
 echo ">>> Installing agentic-setup-user (Claude Code setup for the user)..."
 # Everything the user needs to run Claude Code, in a re-runnable tool:
@@ -1609,7 +1628,7 @@ echo ">>> [$u] Installing Claude Code plugins (official CLI)..."
 # wait on a y/n prompt that this non-interactive run can never answer.
 install_plugin() {  # install_plugin <name> <marketplace>
   local ref="$1@$2"
-  if as_user "$CLAUDE_BIN" plugin install "$ref" --yes 2>/dev/null; then
+  if as_user "$CLAUDE_BIN" plugin install "$ref" --yes; then
     echo "    installed $ref"
   else
     echo "    [WARN] could not install plugin: $ref"
@@ -1820,11 +1839,27 @@ if [ "$AGENTIC_DESKTOP" = yes ]; then
   # Also added: cpu-checker (`kvm-ok` explains a missing /dev/kvm), and
   # gnome-keyring + libpam-gnome-keyring — LXQt has no keyring of its own, and
   # Claude Desktop keeps its sign-in there; the PAM part unlocks it at login.
+  # Not on KDE Plasma (Kubuntu): KDE Wallet is its keyring, and Anthropic's
+  # Linux docs say GNOME Keyring next to it conflicts with it.
   case "$(dpkg --print-architecture)" in
     arm64) CD_EXTRA_WANTED=(qemu-system-arm qemu-efi-aarch64 virtiofsd) ;;
     *)     CD_EXTRA_WANTED=(qemu-system-x86 ovmf virtiofsd) ;;
   esac
-  CD_EXTRA_WANTED+=(cpu-checker gnome-keyring libpam-gnome-keyring)
+  CD_EXTRA_WANTED+=(cpu-checker)
+  # claude-desktop Recommends a keyring, so on KDE apt may still pull
+  # gnome-keyring in; CD_GK_NEW notes that, and it's taken out again below.
+  CD_KDE=no CD_GK_NEW=no
+  if dpkg -s plasma-workspace >/dev/null 2>&1; then
+    CD_KDE=yes
+    dpkg -s gnome-keyring >/dev/null 2>&1 || CD_GK_NEW=yes
+    echo "    KDE Plasma found: KDE Wallet keeps Claude Desktop's sign-in (gnome-keyring not installed)"
+    if [ "$CD_GK_NEW" = no ]; then
+      echo "    [WARN] gnome-keyring is installed and conflicts with KDE Wallet; Claude Desktop may not keep its sign-in."
+      echo "    [WARN] Remove it with: sudo apt remove gnome-keyring libpam-gnome-keyring  (then log out and in)"
+    fi
+  else
+    CD_EXTRA_WANTED+=(gnome-keyring libpam-gnome-keyring)
+  fi
   # apt rejects the whole install for one unknown name, so skip any this
   # release doesn't carry (and say so).
   # CD_EXTRA = the wanted Cowork/keyring packages this release really has;
@@ -1856,6 +1891,11 @@ if [ "$AGENTIC_DESKTOP" = yes ]; then
     rm -f "$CD_KEY"
     echo "    [WARN] Claude Desktop signing key missing or wrong fingerprint; skipped"
   fi
+  if [ "$CD_KDE" = yes ] && [ "$CD_GK_NEW" = yes ] && dpkg -s gnome-keyring >/dev/null 2>&1; then
+    apt-get remove -y -qq gnome-keyring libpam-gnome-keyring \
+      && echo "    removed gnome-keyring that claude-desktop's Recommends pulled in (KDE Wallet is used)" \
+      || echo "    [WARN] could not remove gnome-keyring; it conflicts with KDE Wallet: sudo apt remove gnome-keyring"
+  fi
   # Cowork's packages go on even if the app itself failed, so a later
   # `sudo apt install claude-desktop` is the only step left.
   if ! dpkg -s claude-desktop >/dev/null 2>&1 && [ "${#CD_EXTRA[@]}" -gt 0 ]; then
@@ -1867,11 +1907,12 @@ if [ "$AGENTIC_DESKTOP" = yes ]; then
   # No session file in either folder = no graphical desktop (warning only).
   if ! compgen -G '/usr/share/wayland-sessions/*.desktop' >/dev/null \
      && ! compgen -G '/usr/share/xsessions/*.desktop' >/dev/null; then
-    echo "    [WARN] no desktop session found — Claude Desktop needs a graphical desktop to launch (on a server install: sudo apt install lubuntu-desktop)"
+    echo "    [WARN] no desktop session found — Claude Desktop needs a graphical desktop to launch (on a server install, add one, e.g. sudo apt install lubuntu-desktop or kubuntu-desktop)"
   fi
   # Ubuntu's SDDM PAM file calls pam_gnome_keyring when the module is present;
   # if a customised one doesn't, the keyring asks for the password on first use.
-  if [ -f /etc/pam.d/sddm ] && ! grep -q pam_gnome_keyring /etc/pam.d/sddm; then
+  if [ -f /etc/pam.d/sddm ] && ! dpkg -s plasma-workspace >/dev/null 2>&1 \
+     && ! grep -q pam_gnome_keyring /etc/pam.d/sddm; then
     echo "    [WARN] /etc/pam.d/sddm doesn't unlock the keyring at login; Claude Desktop may ask you to unlock it"
   fi
 
@@ -2158,7 +2199,7 @@ cat > /usr/local/bin/agentic-update << 'UPDATE'
 #!/usr/bin/env bash
 # Coordinated update pass for the Claude Code Lubuntu box.
 #   Run on demand:  agentic-update
-#   Runs weekly via /etc/cron.d/agentic-update. Log: /var/log/agentic-update.log
+#   Runs weekly via agentic-update.timer. Log: /var/log/agentic-update.log
 # Deliberately NOT 'set -e': one component failing must not abort the rest.
 set -uo pipefail
 [ "$(id -u)" -eq 0 ] || exec sudo "$0" "$@"
@@ -2268,6 +2309,16 @@ for u in $AGENTIC_USERS; do
   as_user "$u" bash -c 'command -v claude >/dev/null 2>&1 && claude update' \
     || as_user "$u" bash -c 'curl -fsSL https://claude.ai/install.sh | bash' \
     || echo "    [WARN] Claude Code update failed for $u"
+  # Plugins: DISABLE_AUTOUPDATER also stops Claude Code's plugin auto-update,
+  # and third-party marketplaces (superpowers) never auto-update anyway. So
+  # refresh every marketplace, then update each plugin the shared settings
+  # enable ("already at the latest version" is the usual answer).
+  as_user "$u" claude plugin marketplace update >/dev/null 2>&1 \
+    || echo "    [WARN] plugin marketplace refresh failed for $u"
+  for ref in $(grep -o '"[A-Za-z0-9._-]*@[A-Za-z0-9._-]*": *true' /usr/local/share/agentic/claude-settings.json 2>/dev/null | cut -d'"' -f2); do
+    as_user "$u" claude plugin update "$ref" --yes >/dev/null 2>&1 \
+      || echo "    [WARN] plugin update failed for $u: $ref"
+  done
   echo "    $u: Claude Code $(as_user "$u" claude --version 2>/dev/null || echo 'version unknown')"
 done
 
@@ -2308,17 +2359,35 @@ echo ""
 UPDATE
 chmod +x /usr/local/bin/agentic-update
 
-# cron.d format: minute hour day-of-month month day-of-week USER command.
-# "0 4 * * 0" = 04:00 every Sunday, run as root.
-cat > /etc/cron.d/agentic-update << 'CRON'
-# Weekly coordinated update - Sunday 4:00 AM (this machine's local time)
-# (OS incl. Claude Desktop, npm tools, Rust, Claude Code, CloudCLI UI,
-#  then a health check)
-SHELL=/bin/bash
-PATH=/usr/local/sbin:/usr/local/bin:/sbin:/bin:/usr/sbin:/usr/bin
-0 4 * * 0 root /usr/local/bin/agentic-update
-CRON
-chmod 0644 /etc/cron.d/agentic-update
+# A systemd timer, not cron: Persistent=true runs a missed Sunday pass at the
+# next boot, so a PC or VM that's off at 04:00 Sunday still gets its updates
+# (Claude Code's own auto-updater is off; this pass is what updates it).
+# Re-runs replace the cron file older versions of this script wrote.
+rm -f /etc/cron.d/agentic-update
+cat > /etc/systemd/system/agentic-update.service << 'UNIT'
+[Unit]
+Description=Weekly coordinated update (OS incl. Claude Desktop, npm tools, Rust, Claude Code, CloudCLI UI, health check)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/agentic-update
+UNIT
+cat > /etc/systemd/system/agentic-update.timer << 'UNIT'
+[Unit]
+Description=Weekly coordinated update - Sunday 4:00 AM (this machine's local time), or at the next boot if missed
+
+[Timer]
+OnCalendar=Sun *-*-* 04:00:00
+Persistent=true
+RandomizedDelaySec=10min
+
+[Install]
+WantedBy=timers.target
+UNIT
+systemctl daemon-reload
+systemctl enable --now agentic-update.timer
 
 # Keep the update log small: rotated monthly, the last 3 kept compressed.
 cat > /etc/logrotate.d/agentic-update << 'LOGROTATE'
@@ -2439,7 +2508,7 @@ EOF
 )
   local desk
   if [[ "$CT_DESKTOP" == yes ]]; then
-    desk="Log in to the desktop as **$CT_PRIMARY_USER**, open **Claude** from the menu (or run \`claude-desktop\`) and sign in. Chat, Code and Cowork are set up; Cowork runs its tasks in a small QEMU/KVM VM that the app manages itself. Virtualization at deploy time: $VIRT_NOTE. If Cowork reports a missing requirement, run \`sudo agentic-doctor\`. Not on Linux yet: Computer Use, dictation."
+    desk="Log in to the desktop as **$CT_PRIMARY_USER**, open **Claude** from the menu (or run \`claude-desktop\`) and sign in. Chat, Code and Cowork are set up; Cowork runs its tasks in a small QEMU/KVM VM that the app manages itself. Virtualization at deploy time: $VIRT_NOTE. If Cowork reports a missing requirement, run \`sudo agentic-doctor\`. Not on Linux yet: Computer Use; the Quick Entry hotkey needs X11 or a desktop with the GlobalShortcuts portal (KDE has it)."
   else
     desk="Not installed. Re-run this script and answer Y to add Claude Desktop with Cowork, or see code.claude.com/docs/en/desktop-linux."
   fi
@@ -2634,6 +2703,9 @@ uninstall() {
   rm -f /etc/systemd/system/cloudcli.service
   systemctl daemon-reload || true
   command -v npm >/dev/null 2>&1 && { npm uninstall -g --no-fund --no-audit --loglevel=error @cloudcli-ai/cloudcli || true; }
+  systemctl disable --now agentic-update.timer >/dev/null 2>&1 || true
+  rm -f /etc/systemd/system/agentic-update.timer /etc/systemd/system/agentic-update.service
+  systemctl daemon-reload || true
   rm -f /etc/cron.d/agentic-update /etc/logrotate.d/agentic-update
 
   echo ">>> Tools, settings and drop-ins..."
@@ -2681,8 +2753,9 @@ uninstall() {
   # checks that both are there, in that order; if someone deleted the closing
   # line, removing "to the end of the block" would also delete everything
   # after it, so the file is left alone with a warning instead.
-  local uninstall_bashrc_check='index($0, m) { s=1 } s && $0 == "cd /project 2>/dev/null || true" { f=1 } END { exit !f }'
-  local uninstall_bashrc_awk='index($0, m) { skip=1; next } skip && $0 == "cd /project 2>/dev/null || true" { skip=0; next } !skip'
+  # (Older versions closed it with a plain "cd /project" line; both count.)
+  local uninstall_bashrc_check='function last(l) { return l == "cd /project 2>/dev/null || true" || l == "[ \"$PWD\" != \"$HOME\" ] || cd /project 2>/dev/null || true" } index($0, m) { s=1 } s && last($0) { f=1 } END { exit !f }'
+  local uninstall_bashrc_awk='function last(l) { return l == "cd /project 2>/dev/null || true" || l == "[ \"$PWD\" != \"$HOME\" ] || cd /project 2>/dev/null || true" } index($0, m) { skip=1; next } skip && last($0) { skip=0; next } !skip'
   if grep -qs "── Claude Code Lubuntu ──" /root/.bashrc; then
     if awk -v m="── Claude Code Lubuntu ──" "$uninstall_bashrc_check" /root/.bashrc; then
       # cat > (not mv) keeps the file's owner and mode.

@@ -714,12 +714,16 @@ grep -q '^PLAYWRIGHT_BROWSERS_PATH=' /etc/environment || echo 'PLAYWRIGHT_BROWSE
 
 echo ">>> Installing Node.js (latest LTS via NodeSource)..."
 # setup_lts.x tracks the current LTS line, so fresh deploys get the newest
-# *safe* Node automatically (Node 24 today; it rolls to the next LTS on its own
+# *safe* Node automatically (Node 26 today; it rolls to the next LTS on its own
 # when one lands — no script edit needed). We deliberately track LTS, not the
 # odd/Current line (short-lived, not recommended here). apt upgrades keep it
 # patched within the line; a major-version jump stays a deliberate rebuild
 # rather than an unattended 4 a.m. surprise.
-curl -fsSL https://deb.nodesource.com/setup_lts.x | bash -
+# Downloaded first: piped straight into bash, a failed download would run an
+# empty script, "succeed", and leave Ubuntu's own nodejs (without npm).
+NS_SETUP="$(curl -fsSL https://deb.nodesource.com/setup_lts.x)"
+[ -n "$NS_SETUP" ] || { echo "[ERROR] could not download NodeSource's setup script"; exit 1; }
+bash -c "$NS_SETUP"
 apt-get install -y -qq nodejs
 # Quiet flags reused for every provisioning npm install: drop the funding/audit
 # lines and the deprecation warnings that come from these packages' upstream
@@ -833,8 +837,9 @@ mkdir -p /usr/local/share/agentic/skills
 #     prefix match, so "mkfs*" also catches mkfs.ext4 & friends. ("cmd:*" is an
 #     accepted alias for "cmd *".) Deny rules don't follow a binary by full path
 #     or through `sh -c`; they're a floor, not a sandbox.
-# DISABLE_AUTOUPDATER stops Claude's background auto-updater only; we update
-# deliberately via `claude update` in agentic-update, which still works.
+# DISABLE_AUTOUPDATER stops Claude's background auto-updater, and with it
+# plugin auto-updates; we update both deliberately in agentic-update
+# (`claude update`, then `claude plugin update`), which still work.
 cat > /usr/local/share/agentic/claude-settings.json << 'SETTINGS'
 {
   "$schema": "https://json.schemastore.org/claude-code-settings.json",
@@ -924,10 +929,15 @@ echo ">>> Staging webapp-testing skill (from anthropics/skills)..."
 # Cloned into a fresh private temp dir (a fixed /tmp path could already exist,
 # left over or made by someone else, and stop a re-run).
 SKILLS_TMP="$(mktemp -d)"
-git clone --depth 1 --filter=blob:none --sparse https://github.com/anthropics/skills.git "$SKILLS_TMP/skills"
-cd "$SKILLS_TMP/skills" && git sparse-checkout set skills/webapp-testing
-rm -rf /usr/local/share/agentic/skills/webapp-testing
-cp -r "$SKILLS_TMP/skills/skills/webapp-testing" /usr/local/share/agentic/skills/webapp-testing
+# Optional: a failed download warns and leaves any earlier copy in place.
+if git clone -q --depth 1 --filter=blob:none --sparse https://github.com/anthropics/skills.git "$SKILLS_TMP/skills" \
+   && git -C "$SKILLS_TMP/skills" sparse-checkout set skills/webapp-testing \
+   && [ -d "$SKILLS_TMP/skills/skills/webapp-testing" ]; then
+  rm -rf /usr/local/share/agentic/skills/webapp-testing
+  cp -r "$SKILLS_TMP/skills/skills/webapp-testing" /usr/local/share/agentic/skills/webapp-testing
+else
+  echo "    [WARN] could not download the webapp-testing skill; skipped"
+fi
 chmod -R a+rX /usr/local/share/agentic
 cd /
 rm -rf "$SKILLS_TMP"
@@ -1058,9 +1068,9 @@ to confirm what's active.
 - **typescript-lsp / pyright-lsp / gopls-lsp / rust-analyzer-lsp / clangd-lsp**:
   real-time diagnostics + navigation (backed by the language servers on PATH)
 - **superpowers**: Development workflow framework — brainstorm → plan → implement with TDD
-  - /superpowers:brainstorm — Refine ideas before coding
-  - /superpowers:write-plan — Create implementation plans
-  - /superpowers:execute-plan — Execute plans in batches via subagents
+  - /superpowers:brainstorming — Refine ideas before coding
+  - /superpowers:writing-plans — Create implementation plans
+  - /superpowers:executing-plans — Execute plans in batches via subagents
   - Auto-activating skills: test-driven-development, systematic-debugging, verification-before-completion
 - **elements-of-style**: Writing-style guidance for prose, docs, and commit messages
 - **webapp-testing** (local skill, not a marketplace plugin): Playwright-based
@@ -1068,6 +1078,12 @@ to confirm what's active.
 CLAUDEMD
 sed -i -e "s/__USERS__/${AGENTIC_USERS}/" -e "s/__PRIMARY__/${AGENTIC_PRIMARY}/" "$CLAUDEMD_TMP"
 chmod 644 "$CLAUDEMD_TMP"
+# A re-run regenerates it; if it was edited since, the old copy is kept beside it.
+if [ -f /project/CLAUDE.md ] && ! cmp -s "$CLAUDEMD_TMP" /project/CLAUDE.md; then
+  CLAUDEMD_BAK="/project/CLAUDE.md.bak-$(date +%Y%m%d-%H%M%S)"
+  (cd / && runuser -u "$AGENTIC_PRIMARY" -- cp -p /project/CLAUDE.md "$CLAUDEMD_BAK") \
+    && echo "    [WARN] /project/CLAUDE.md changed since the last run; your copy is saved as $CLAUDEMD_BAK"
+fi
 (cd / && runuser -u "$AGENTIC_PRIMARY" -- install -m 644 "$CLAUDEMD_TMP" /project/CLAUDE.md)
 rm -f "$CLAUDEMD_TMP"
 # Hand back anything under /project an older run created as root (chown -R
@@ -1273,7 +1289,7 @@ echo ">>> [$u] Installing Claude Code plugins (official CLI)..."
 # wait on a y/n prompt that this non-interactive run can never answer.
 install_plugin() {  # install_plugin <name> <marketplace>
   local ref="$1@$2"
-  if as_user "$CLAUDE_BIN" plugin install "$ref" --yes 2>/dev/null; then
+  if as_user "$CLAUDE_BIN" plugin install "$ref" --yes; then
     echo "    installed $ref"
   else
     echo "    [WARN] could not install plugin: $ref"
@@ -1778,6 +1794,16 @@ for u in $AGENTIC_USERS; do
   as_user "$u" bash -c 'command -v claude >/dev/null 2>&1 && claude update' \
     || as_user "$u" bash -c 'curl -fsSL https://claude.ai/install.sh | bash' \
     || echo "    [WARN] Claude Code update failed for $u"
+  # Plugins: DISABLE_AUTOUPDATER also stops Claude Code's plugin auto-update,
+  # and third-party marketplaces (superpowers) never auto-update anyway. So
+  # refresh every marketplace, then update each plugin the shared settings
+  # enable ("already at the latest version" is the usual answer).
+  as_user "$u" claude plugin marketplace update >/dev/null 2>&1 \
+    || echo "    [WARN] plugin marketplace refresh failed for $u"
+  for ref in $(grep -o '"[A-Za-z0-9._-]*@[A-Za-z0-9._-]*": *true' /usr/local/share/agentic/claude-settings.json 2>/dev/null | cut -d'"' -f2); do
+    as_user "$u" claude plugin update "$ref" --yes >/dev/null 2>&1 \
+      || echo "    [WARN] plugin update failed for $u: $ref"
+  done
   echo "    $u: Claude Code $(as_user "$u" claude --version 2>/dev/null || echo 'version unknown')"
 done
 
