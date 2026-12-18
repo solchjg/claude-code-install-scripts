@@ -582,7 +582,18 @@ get_config() {
 # ── Hostname ────────────────────────────────────────────────────────────────
 # Only touched when you changed it at the prompt. /etc/hosts keeps the Debian
 # 127.0.1.1 line in step, or sudo complains "unable to resolve host".
+# Where cloud-init is installed (Ubuntu Server for the Pi, and images set up
+# through it), it sets the hostname from its own data at every boot and would
+# undo the one chosen here; preserve_hostname tells it to leave it alone. The
+# file is named to sort after the image's own cloud.cfg.d files, and
+# --uninstall removes it.
+CLOUD_HOSTNAME_CFG=/etc/cloud/cloud.cfg.d/zz-agentic-preserve-hostname.cfg
 apply_hostname() {
+  if command -v cloud-init >/dev/null 2>&1 && [[ -d /etc/cloud/cloud.cfg.d ]]; then
+    printf '%s\n' "# Written by the Claude Code Pi deployer: keep the hostname it set, rather than" \
+      "# cloud-init's at every boot. Its --uninstall removes this file." \
+      "preserve_hostname: true" > "$CLOUD_HOSTNAME_CFG"
+  fi
   [[ "$CT_HOSTNAME" != "$(hostname)" ]] || return 0
   info "Setting hostname to $CT_HOSTNAME..."
   hostnamectl set-hostname "$CT_HOSTNAME"
@@ -718,6 +729,36 @@ if [ ! -f /etc/agentic/os-packages-kept ]; then
   fi
   mkdir -p /etc/agentic
   printf '%s\n' $OS_LEFTOVERS > /etc/agentic/os-packages-kept
+fi
+
+# Before-state for --uninstall, recorded once, on the first run, before this
+# script installs or changes anything: whether SSH was on (Ubuntu runs it from
+# ssh.socket, others from ssh.service), and which of the packages --uninstall
+# may remove were already installed (those it keeps). A box deployed by an
+# older version (users.conf exists, this file doesn't) can't tell any more:
+# "unknown" makes --uninstall leave SSH on and treat packages as before.
+if [ ! -f /etc/agentic/state-before ]; then
+  mkdir -p /etc/agentic
+  if [ -f /etc/agentic/users.conf ]; then
+    echo 'SSH_WAS_ON=unknown' > /etc/agentic/state-before
+  else
+    SSH_WAS_ON=no
+    for unit in ssh.service ssh.socket; do
+      if systemctl is-enabled --quiet "$unit" 2>/dev/null || systemctl is-active --quiet "$unit" 2>/dev/null; then
+        SSH_WAS_ON=yes
+      fi
+    done
+    PKGS_BEFORE=""
+    for p in claude-desktop gh nodejs clangd; do
+      if [ "$(dpkg-query -W -f='${db:Status-Status}' "$p" 2>/dev/null)" = installed ]; then
+        PKGS_BEFORE="$PKGS_BEFORE $p"
+      fi
+    done
+    { echo "# Written by the Claude Code Pi deployer's first run, before it changed anything. Read by --uninstall."
+      echo "SSH_WAS_ON=$SSH_WAS_ON"
+      echo "PKGS_BEFORE=\"${PKGS_BEFORE# }\""
+    } > /etc/agentic/state-before
+  fi
 fi
 
 echo ">>> Setting timezone to $AGENTIC_TZ..."
@@ -1090,19 +1131,29 @@ fi
 # user's authorized_keys, with the permissions sshd insists on (700 / 600).
 if [ -s /root/agentic-provision.pub ]; then
   # Root gets the key too (the Proxmox deployer set it at container creation).
+  # Each key this run really adds is noted in /etc/agentic/ssh-keys-added
+  # ("<account> <key>"), so --uninstall can offer to take it out again.
   install -d -m 700 /root/.ssh
-  grep -qxF "$(cat /root/agentic-provision.pub)" /root/.ssh/authorized_keys 2>/dev/null \
-    || cat /root/agentic-provision.pub >> /root/.ssh/authorized_keys
+  mkdir -p /etc/agentic
+  if ! grep -qxF "$(cat /root/agentic-provision.pub)" /root/.ssh/authorized_keys 2>/dev/null; then
+    cat /root/agentic-provision.pub >> /root/.ssh/authorized_keys
+    printf 'root %s\n' "$(cat /root/agentic-provision.pub)" >> /etc/agentic/ssh-keys-added
+  fi
   chmod 600 /root/.ssh/authorized_keys
   for u in $AGENTIC_USERS; do
     h="$(getent passwd "$u" | cut -d: -f6)"
     # Written AS the user (the key comes in on stdin, since they can't read
     # root's copy): a symlink planted in their home can't redirect a root
-    # write. sshd wants ~/.ssh 700 and authorized_keys 600.
-    runuser -u "$u" -- sh -c 'cd "$1" && install -d -m 700 .ssh && k="$(cat)" \
-      && { grep -qxF "$k" .ssh/authorized_keys 2>/dev/null || printf "%s\n" "$k" >> .ssh/authorized_keys; } \
-      && chmod 600 .ssh/authorized_keys' sh "$h" < /root/agentic-provision.pub
+    # write. sshd wants ~/.ssh 700 and authorized_keys 600. Prints "added"
+    # when the key wasn't there yet.
+    KEY_ADDED="$(runuser -u "$u" -- sh -c 'cd "$1" && install -d -m 700 .ssh && k="$(cat)" \
+      && { grep -qxF "$k" .ssh/authorized_keys 2>/dev/null || { printf "%s\n" "$k" >> .ssh/authorized_keys && echo added; }; } \
+      && chmod 600 .ssh/authorized_keys' sh "$h" < /root/agentic-provision.pub)"
+    if [ "$KEY_ADDED" = added ]; then
+      printf '%s %s\n' "$u" "$(cat /root/agentic-provision.pub)" >> /etc/agentic/ssh-keys-added
+    fi
   done
+  chmod 600 /etc/agentic/ssh-keys-added 2>/dev/null || true
 fi
 rm -f /root/agentic-provision.pub
 # The Claude user, read by agentic-setup-user / agentic-doctor / agentic-update.
@@ -1652,8 +1703,11 @@ sed -i "s/^#*PermitRootLogin.*/PermitRootLogin $ROOT_LOGIN/" /etc/ssh/sshd_confi
 sed -i "s/^#*PasswordAuthentication.*/PasswordAuthentication yes/" /etc/ssh/sshd_config
 # Claude Desktop's SSH sessions copy files over SFTP; Ubuntu ships the line, but
 # make sure it's there.
-grep -qE '^[[:space:]]*Subsystem[[:space:]]+sftp' /etc/ssh/sshd_config \
-  || echo 'Subsystem sftp /usr/lib/openssh/sftp-server' >> /etc/ssh/sshd_config
+# (--uninstall takes the line out again when this run added it.)
+if ! grep -qE '^[[:space:]]*Subsystem[[:space:]]+sftp' /etc/ssh/sshd_config; then
+  echo 'Subsystem sftp /usr/lib/openssh/sftp-server' >> /etc/ssh/sshd_config
+  echo 'SFTP_ADDED=yes' >> /etc/agentic/state-before
+fi
 if grep -qE '^[[:space:]]*Include[[:space:]]+/etc/ssh/sshd_config\.d/' /etc/ssh/sshd_config; then
   mkdir -p /etc/ssh/sshd_config.d
   cat > /etc/ssh/sshd_config.d/00-agentic.conf <<SSHD
@@ -2851,10 +2905,13 @@ offer_reboot() {
 # what this script set up. It asks first, shows the plan, and only starts after
 # you type "uninstall". Always removed: the web UI, the agentic-* tools, the
 # weekly update, the settings and drop-ins under /etc and /usr/local the script
-# wrote, and its shell block; sshd_config's two edited lines go back to how
-# they were before the first deploy. Asked about: the dev toolchains, the apt
-# software it added, the memory tuning, the config.txt boot change, and the
-# Claude user's own Claude data. Never touched: the user account and its
+# wrote (cloud-init's preserve_hostname file included), and its shell block;
+# sshd_config's edited lines go back to how they were before the first deploy.
+# Asked about: the dev toolchains, the apt software it added (not packages that
+# were there before the first deploy), the memory tuning, the config.txt boot
+# change, the Claude user's own Claude data and, defaulting to no, turning SSH
+# off again (only if the first deploy found it off) and the SSH key it added.
+# Never touched: the user account and its
 # password, root's password, /project, the hostname, timezone and locale, the
 # sudoers edits (their backups are in /root/*.agentic-bak), and the base
 # packages (git, curl, build tools, Python, the SSH server...) that other
@@ -2877,15 +2934,25 @@ uninstall() {
     AGENTIC_USERS="${AGENTIC_USERS// /}"
     [[ -z "$AGENTIC_USERS" ]] || id "$AGENTIC_USERS" >/dev/null 2>&1 || error "No such user: $AGENTIC_USERS"
   fi
+  # What the first deploy found before it changed anything (see state-before
+  # in the provision script). No file, or "unknown" (a box deployed by an
+  # older version): SSH is left on and packages are handled as before.
+  local SSH_WAS_ON=unknown PKGS_BEFORE="" SFTP_ADDED=no KEYS_ADDED=""
+  if [[ -f /etc/agentic/state-before ]]; then
+    SSH_WAS_ON="$(sed -n 's/^SSH_WAS_ON=//p' /etc/agentic/state-before | head -1)"
+    PKGS_BEFORE="$(sed -n 's/^PKGS_BEFORE="\(.*\)"$/\1/p' /etc/agentic/state-before | head -1)"
+    grep -qx 'SFTP_ADDED=yes' /etc/agentic/state-before && SFTP_ADDED=yes
+  fi
+  [[ -s /etc/agentic/ssh-keys-added ]] && KEYS_ADDED="$(cat /etc/agentic/ssh-keys-added)"
   echo ""
   echo -e "${BOLD}Uninstall${NC}: removes what this script set up${AGENTIC_USERS:+ for $AGENTIC_USERS}."
   echo "Always removed: the web UI (CloudCLI), agentic-update/-doctor/-setup-user/-errorlog,"
   echo "the weekly update, /etc/agentic, /usr/local/share/agentic, the root 'claude' stub, the"
-  echo "SSH and apt drop-ins, the shell block in .bashrc and the npm install-script setting."
+  echo "SSH, apt and cloud-init drop-ins, the shell block in .bashrc and the npm install-script setting."
   echo ""
-  local RM_TOOLS=no RM_APT=no RM_DATA=no RM_MEM=no RM_BOOT=no
+  local RM_TOOLS=no RM_APT=no RM_DATA=no RM_MEM=no RM_BOOT=no RM_SSH=no RM_KEYS=no
   uninstall_yes "Remove the dev toolchains it installed (Go, Rust, gopls, rust-analyzer, the global npm tools, Playwright and its browsers)?" y && RM_TOOLS=yes
-  uninstall_yes "Remove the apt software it added (Node.js and the NodeSource repo, gh and its repo, Claude Desktop and its repo, clangd)? Other software you installed may use them." n && RM_APT=yes
+  uninstall_yes "Remove the apt software it added (Node.js and the NodeSource repo, gh and its repo, Claude Desktop and its repo, clangd; any of them that were installed before the first deploy stay)? Other software you installed may use them." n && RM_APT=yes
   if [[ -n "$(ls /etc/sysctl.d/90-agentic-*.conf /etc/rpi/swap.conf.d/90-agentic-memory.conf 2>/dev/null)" ]] \
      || grep -qs 'Managed by the Claude Code Pi deployer' /etc/default/zramswap; then
     uninstall_yes "Undo the memory tuning (the script's zram swap and kernel memory settings)? Swap goes back to the OS's own after a reboot." y && RM_MEM=yes
@@ -2895,6 +2962,15 @@ uninstall() {
   fi
   if [[ -n "$AGENTIC_USERS" ]]; then
     uninstall_yes "Delete $AGENTIC_USERS's Claude Code data (~/.claude, ~/.claude.json, the claude install, ~/.cloudcli, the notes card, Agentic-Errors.txt)? This signs Claude out and deletes its settings, plugins and history." n && RM_DATA=yes
+  fi
+  # SSH: only offered when the first deploy found it off, and kept by default,
+  # because turning it off (or taking a key away) can cut off whoever is
+  # running this over SSH right now.
+  if [[ "$SSH_WAS_ON" == no ]]; then
+    uninstall_yes "SSH was off before the first deploy turned it on. Turn it off again? Nobody can log in over SSH afterwards, including you if that's how you're connected now." n && RM_SSH=yes
+  fi
+  if [[ -n "$KEYS_ADDED" ]]; then
+    uninstall_yes "Remove the SSH key the deploy added to authorized_keys (for: $(awk '{print $1}' <<< "$KEYS_ADDED" | sort -u | paste -sd' '))? Logins with that key stop working." n && RM_KEYS=yes
   fi
   echo ""
   echo "Kept: the user account, /project, root's password, hostname/timezone/locale, the"
@@ -2950,6 +3026,9 @@ uninstall() {
       && cat /etc/environment.agentic-new > /etc/environment
     rm -f /etc/environment.agentic-new
   fi
+  # cloud-init's preserve_hostname: without it, cloud-init may set the
+  # hostname from its own data again at the next boot.
+  rm -f "$CLOUD_HOSTNAME_CFG"
   git config --system --unset-all safe.directory '^/project(/\*)?$' 2>/dev/null || true
   # npm's install-script allowlist (root's; the user's is below).
   command -v npm >/dev/null 2>&1 && { npm config delete allow-scripts 2>/dev/null || true; }
@@ -2960,9 +3039,11 @@ uninstall() {
   # stays a backslash. Never restart into a config sshd rejects.
   rm -f /etc/ssh/sshd_config.d/00-agentic.conf
   if [[ -f /etc/ssh/sshd_config ]]; then
-    ROOT_LINE="$ssh_orig_root" PW_LINE="$ssh_orig_pw" awk '
+    # The sftp line too, when the deploy is the one that added it.
+    ROOT_LINE="$ssh_orig_root" PW_LINE="$ssh_orig_pw" DROP_SFTP="$SFTP_ADDED" awk '
       /^PermitRootLogin /        && ENVIRON["ROOT_LINE"] != "" { print ENVIRON["ROOT_LINE"]; next }
       /^PasswordAuthentication / && ENVIRON["PW_LINE"]   != "" { print ENVIRON["PW_LINE"];   next }
+      ENVIRON["DROP_SFTP"] == "yes" && $0 == "Subsystem sftp /usr/lib/openssh/sftp-server" { next }
       { print }' /etc/ssh/sshd_config > /etc/ssh/sshd_config.agentic-new \
       && cat /etc/ssh/sshd_config.agentic-new > /etc/ssh/sshd_config
     rm -f /etc/ssh/sshd_config.agentic-new
@@ -2973,6 +3054,41 @@ uninstall() {
     systemctl reload ssh 2>/dev/null || systemctl restart ssh 2>/dev/null || true
   else
     warn "sshd's config test failed after the change; check /etc/ssh/sshd_config before the next restart"
+  fi
+  # SSH itself: off again only if it was off before the first deploy and you
+  # said so above. Sessions already open stay open (sshd only stops listening).
+  if [[ "$RM_SSH" == yes ]]; then
+    systemctl disable --now ssh.socket >/dev/null 2>&1 || true
+    systemctl disable --now ssh.service >/dev/null 2>&1 || true
+    echo "    SSH turned off, as it was before the first deploy (turn it back on with: sudo systemctl enable --now ssh)"
+  elif [[ "$SSH_WAS_ON" == no ]]; then
+    echo "    SSH left on (it was off before the first deploy; turn it off with: sudo systemctl disable --now ssh)"
+  elif [[ "$SSH_WAS_ON" == unknown ]]; then
+    echo "    SSH left on: this box was deployed before the script noted whether SSH was on"
+  fi
+  # The SSH keys the deploy added (only the exact lines it wrote).
+  if [[ "$RM_KEYS" == yes ]]; then
+    local acct key
+    while read -r acct key; do
+      [[ -n "$key" ]] || continue
+      if [[ "$acct" == root ]]; then
+        if [[ -f /root/.ssh/authorized_keys ]]; then
+          K="$key" awk '$0 != ENVIRON["K"]' /root/.ssh/authorized_keys > /root/.ssh/authorized_keys.agentic-new \
+            && cat /root/.ssh/authorized_keys.agentic-new > /root/.ssh/authorized_keys
+          rm -f /root/.ssh/authorized_keys.agentic-new
+        fi
+      else
+        u="$acct"
+        id "$u" >/dev/null 2>&1 || continue
+        h="$(getent passwd "$u" | cut -d: -f6)"
+        # As the user, like the deploy wrote it.
+        as_claude_user env K="$key" sh -c 'f="$1/.ssh/authorized_keys"; [ -f "$f" ] && [ ! -L "$f" ] || exit 0
+          awk "$2" "$f" > "$f.agentic-new" && cat "$f.agentic-new" > "$f"; rm -f "$f.agentic-new"' \
+          sh "$h" '$0 != ENVIRON["K"]' \
+          || warn "Couldn't remove the deploy's key from $h/.ssh/authorized_keys; remove it by hand."
+      fi
+      echo "    removed the deploy's SSH key from $acct's authorized_keys"
+    done <<< "$KEYS_ADDED"
   fi
   # The shell block, from root's .bashrc and (as them) the user's. The block
   # runs from its marker line to its closing "cd /project" line. The first awk
@@ -3050,8 +3166,11 @@ uninstall() {
       npm uninstall -g --no-fund --no-audit --loglevel=error \
         typescript ts-node eslint prettier typescript-language-server pyright playwright || true
     fi
+    # Packages that were installed before the first deploy stay.
     for p in claude-desktop gh nodejs clangd; do
-      dpkg -s "$p" >/dev/null 2>&1 && pkgs+=("$p")
+      dpkg -s "$p" >/dev/null 2>&1 || continue
+      if [[ " $PKGS_BEFORE " == *" $p "* ]]; then echo "    keeping $p (it was installed before the first deploy)"; continue; fi
+      pkgs+=("$p")
     done
     if [[ ${#pkgs[@]} -gt 0 ]]; then
       apt-get purge -y -qq "${pkgs[@]}" || warn "some packages didn't uninstall: ${pkgs[*]}"

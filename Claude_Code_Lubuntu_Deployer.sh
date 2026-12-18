@@ -20,14 +20,18 @@
 #   - Lubuntu 26.04 LTS (64-bit, x86_64) — the target. Claude Desktop's Linux
 #     beta officially supports Ubuntu 22.04+, and Lubuntu is Ubuntu with the
 #     LXQt desktop.
-#   - Other Ubuntu 24.04+ flavours (Ubuntu, Kubuntu, Xubuntu...) work too; the
-#     script warns but carries on. arm64 is accepted (Claude Desktop ships an
-#     arm64 build), though Lubuntu itself only publishes x86_64 images.
+#   - Other Ubuntu 24.04+ flavours (Ubuntu GNOME, Kubuntu, Xubuntu...) work too;
+#     the script says which one it found and carries on. arm64 is accepted
+#     (Claude Desktop ships an arm64 build), though Lubuntu itself only
+#     publishes x86_64 images.
 #   Not supported: running this inside a container (LXC/Docker/WSL) — use the
 #   Proxmox LXC deployer for that. Inside a VM it works, but Cowork then needs
 #   nested virtualization turned on in the hypervisor.
 #
 # Running it in a Proxmox Lubuntu VM:
+#   To build the VM itself, use ubuntu-vm.sh from
+#   https://github.com/solchjg/ubuntu-proxmox-vm-install (Ubuntu GNOME, Lubuntu
+#   or Kubuntu desktop VMs).
 #   The script runs unchanged — to it a VM looks like a normal Lubuntu machine.
 #   What needs setting is the VM itself, in Proxmox (no script option for it):
 #   - Cowork needs NESTED virtualization, because its own VM runs inside this
@@ -238,8 +242,16 @@ preflight() {
   # so the summary and notes can say which flavour this is.
   # '*sessions' matches both xsessions/ (X11) and wayland-sessions/, so an
   # LXQt X11 or Wayland session both count.
+  # Kubuntu (KDE Plasma) and plain Ubuntu (GNOME) are told apart the same way;
+  # both work: Claude Desktop keeps its sign-in in KDE Wallet or GNOME Keyring.
   if dpkg -s lubuntu-desktop &>/dev/null || compgen -G '/usr/share/*sessions/lxqt*.desktop' >/dev/null; then
     HOST_OS="Lubuntu ${VERSION_ID}"
+  elif dpkg -s kubuntu-desktop &>/dev/null || dpkg -s plasma-workspace &>/dev/null; then
+    HOST_OS="Kubuntu ${VERSION_ID} (KDE Plasma)"
+    warn "This is Kubuntu (KDE Plasma), not Lubuntu's LXQt. It works: KDE Wallet keeps Claude Desktop's sign-in, so gnome-keyring isn't added."
+  elif dpkg -s ubuntu-desktop &>/dev/null || dpkg -s ubuntu-desktop-minimal &>/dev/null || dpkg -s gnome-shell &>/dev/null; then
+    HOST_OS="Ubuntu ${VERSION_ID} (GNOME)"
+    warn "This is Ubuntu with GNOME, not Lubuntu's LXQt. It works: GNOME Keyring keeps Claude Desktop's sign-in. GNOME has no X11 session, so Claude Desktop's Quick Entry hotkey may not work there."
   else
     HOST_OS="Ubuntu ${VERSION_ID} (${XDG_CURRENT_DESKTOP:-unknown desktop})"
     warn "This doesn't look like Lubuntu (no lubuntu-desktop / LXQt). It should still work on other Ubuntu flavours."
@@ -728,6 +740,36 @@ if [ ! -f /etc/agentic/os-packages-kept ]; then
   printf '%s\n' $OS_LEFTOVERS > /etc/agentic/os-packages-kept
 fi
 
+# Before-state for --uninstall, recorded once, on the first run, before this
+# script installs or changes anything: whether SSH was on (Ubuntu runs it from
+# ssh.socket, others from ssh.service), and which of the packages --uninstall
+# may remove were already installed (those it keeps). A box deployed by an
+# older version (users.conf exists, this file doesn't) can't tell any more:
+# "unknown" makes --uninstall leave SSH on and treat packages as before.
+if [ ! -f /etc/agentic/state-before ]; then
+  mkdir -p /etc/agentic
+  if [ -f /etc/agentic/users.conf ]; then
+    echo 'SSH_WAS_ON=unknown' > /etc/agentic/state-before
+  else
+    SSH_WAS_ON=no
+    for unit in ssh.service ssh.socket; do
+      if systemctl is-enabled --quiet "$unit" 2>/dev/null || systemctl is-active --quiet "$unit" 2>/dev/null; then
+        SSH_WAS_ON=yes
+      fi
+    done
+    PKGS_BEFORE=""
+    for p in claude-desktop gh nodejs clangd qemu-system-x86 qemu-system-arm ovmf qemu-efi-aarch64 virtiofsd cpu-checker gnome-keyring libpam-gnome-keyring; do
+      if [ "$(dpkg-query -W -f='${db:Status-Status}' "$p" 2>/dev/null)" = installed ]; then
+        PKGS_BEFORE="$PKGS_BEFORE $p"
+      fi
+    done
+    { echo "# Written by the Claude Code Lubuntu deployer's first run, before it changed anything. Read by --uninstall."
+      echo "SSH_WAS_ON=$SSH_WAS_ON"
+      echo "PKGS_BEFORE=\"${PKGS_BEFORE# }\""
+    } > /etc/agentic/state-before
+  fi
+fi
+
 echo ">>> Setting timezone to $AGENTIC_TZ..."
 # Chosen at the prompt (defaults to what the Lubuntu installer already set, or
 # America/New_York when the machine is still on UTC). The weekly update runs at 4 AM
@@ -902,19 +944,29 @@ fi
 # user's authorized_keys, with the permissions sshd insists on (700 / 600).
 if [ -s /root/agentic-provision.pub ]; then
   # Root gets the key too (the Proxmox deployer set it at container creation).
+  # Each key this run really adds is noted in /etc/agentic/ssh-keys-added
+  # ("<account> <key>"), so --uninstall can offer to take it out again.
   install -d -m 700 /root/.ssh
-  grep -qxF "$(cat /root/agentic-provision.pub)" /root/.ssh/authorized_keys 2>/dev/null \
-    || cat /root/agentic-provision.pub >> /root/.ssh/authorized_keys
+  mkdir -p /etc/agentic
+  if ! grep -qxF "$(cat /root/agentic-provision.pub)" /root/.ssh/authorized_keys 2>/dev/null; then
+    cat /root/agentic-provision.pub >> /root/.ssh/authorized_keys
+    printf 'root %s\n' "$(cat /root/agentic-provision.pub)" >> /etc/agentic/ssh-keys-added
+  fi
   chmod 600 /root/.ssh/authorized_keys
   for u in $AGENTIC_USERS; do
     h="$(getent passwd "$u" | cut -d: -f6)"
     # Written AS the user (the key comes in on stdin, since they can't read
     # root's copy): a symlink planted in their home can't redirect a root
-    # write. sshd wants ~/.ssh 700 and authorized_keys 600.
-    runuser -u "$u" -- sh -c 'cd "$1" && install -d -m 700 .ssh && k="$(cat)" \
-      && { grep -qxF "$k" .ssh/authorized_keys 2>/dev/null || printf "%s\n" "$k" >> .ssh/authorized_keys; } \
-      && chmod 600 .ssh/authorized_keys' sh "$h" < /root/agentic-provision.pub
+    # write. sshd wants ~/.ssh 700 and authorized_keys 600. Prints "added"
+    # when the key wasn't there yet.
+    KEY_ADDED="$(runuser -u "$u" -- sh -c 'cd "$1" && install -d -m 700 .ssh && k="$(cat)" \
+      && { grep -qxF "$k" .ssh/authorized_keys 2>/dev/null || { printf "%s\n" "$k" >> .ssh/authorized_keys && echo added; }; } \
+      && chmod 600 .ssh/authorized_keys' sh "$h" < /root/agentic-provision.pub)"
+    if [ "$KEY_ADDED" = added ]; then
+      printf '%s %s\n' "$u" "$(cat /root/agentic-provision.pub)" >> /etc/agentic/ssh-keys-added
+    fi
   done
+  chmod 600 /etc/agentic/ssh-keys-added 2>/dev/null || true
 fi
 rm -f /root/agentic-provision.pub
 # The Claude user, read by agentic-setup-user / agentic-doctor / agentic-update.
@@ -1441,8 +1493,11 @@ sed -i "s/^#*PermitRootLogin.*/PermitRootLogin $ROOT_LOGIN/" /etc/ssh/sshd_confi
 sed -i "s/^#*PasswordAuthentication.*/PasswordAuthentication yes/" /etc/ssh/sshd_config
 # Claude Desktop's SSH sessions copy files over SFTP; Ubuntu ships the line, but
 # make sure it's there.
-grep -qE '^[[:space:]]*Subsystem[[:space:]]+sftp' /etc/ssh/sshd_config \
-  || echo 'Subsystem sftp /usr/lib/openssh/sftp-server' >> /etc/ssh/sshd_config
+# (--uninstall takes the line out again when this run added it.)
+if ! grep -qE '^[[:space:]]*Subsystem[[:space:]]+sftp' /etc/ssh/sshd_config; then
+  echo 'Subsystem sftp /usr/lib/openssh/sftp-server' >> /etc/ssh/sshd_config
+  echo 'SFTP_ADDED=yes' >> /etc/agentic/state-before
+fi
 if grep -qE '^[[:space:]]*Include[[:space:]]+/etc/ssh/sshd_config\.d/' /etc/ssh/sshd_config; then
   mkdir -p /etc/ssh/sshd_config.d
   cat > /etc/ssh/sshd_config.d/00-agentic.conf <<SSHD
@@ -1840,7 +1895,8 @@ if [ "$AGENTIC_DESKTOP" = yes ]; then
   # gnome-keyring + libpam-gnome-keyring — LXQt has no keyring of its own, and
   # Claude Desktop keeps its sign-in there; the PAM part unlocks it at login.
   # Not on KDE Plasma (Kubuntu): KDE Wallet is its keyring, and Anthropic's
-  # Linux docs say GNOME Keyring next to it conflicts with it.
+  # Linux docs say GNOME Keyring next to it conflicts with it. On Ubuntu's
+  # GNOME desktop both packages are already there and are the right keyring.
   case "$(dpkg --print-architecture)" in
     arm64) CD_EXTRA_WANTED=(qemu-system-arm qemu-efi-aarch64 virtiofsd) ;;
     *)     CD_EXTRA_WANTED=(qemu-system-x86 ovmf virtiofsd) ;;
@@ -1849,7 +1905,9 @@ if [ "$AGENTIC_DESKTOP" = yes ]; then
   # claude-desktop Recommends a keyring, so on KDE apt may still pull
   # gnome-keyring in; CD_GK_NEW notes that, and it's taken out again below.
   CD_KDE=no CD_GK_NEW=no
-  if dpkg -s plasma-workspace >/dev/null 2>&1; then
+  # A box with GNOME as well (ubuntu-desktop plus Plasma) keeps gnome-keyring:
+  # GNOME's own login needs it, so the KDE branch is only for Plasma alone.
+  if dpkg -s plasma-workspace >/dev/null 2>&1 && ! dpkg -s gnome-shell >/dev/null 2>&1; then
     CD_KDE=yes
     dpkg -s gnome-keyring >/dev/null 2>&1 || CD_GK_NEW=yes
     echo "    KDE Plasma found: KDE Wallet keeps Claude Desktop's sign-in (gnome-keyring not installed)"
@@ -1907,7 +1965,7 @@ if [ "$AGENTIC_DESKTOP" = yes ]; then
   # No session file in either folder = no graphical desktop (warning only).
   if ! compgen -G '/usr/share/wayland-sessions/*.desktop' >/dev/null \
      && ! compgen -G '/usr/share/xsessions/*.desktop' >/dev/null; then
-    echo "    [WARN] no desktop session found — Claude Desktop needs a graphical desktop to launch (on a server install, add one, e.g. sudo apt install lubuntu-desktop or kubuntu-desktop)"
+    echo "    [WARN] no desktop session found — Claude Desktop needs a graphical desktop to launch (on a server install, add one, e.g. sudo apt install lubuntu-desktop, kubuntu-desktop or ubuntu-desktop)"
   fi
   # Ubuntu's SDDM PAM file calls pam_gnome_keyring when the module is present;
   # if a customised one doesn't, the keyring asks for the password on first use.
@@ -2644,9 +2702,11 @@ offer_reboot() {
 # script set up. It asks first, shows the plan, and only starts after you type
 # "uninstall". Always removed: the web UI, the agentic-* tools, the weekly
 # update, the settings and drop-ins under /etc and /usr/local the script wrote,
-# and its shell block; sshd_config's two edited lines go back to how they were
+# and its shell block; sshd_config's edited lines go back to how they were
 # before the first deploy. Asked about: the dev toolchains, the apt software it
-# added, and the Claude user's own Claude data. Never touched: the user account
+# added (not packages that were there before the first deploy), the Claude
+# user's own Claude data and, defaulting to no, turning SSH off again (only if
+# the first deploy found it off) and the SSH key it added. Never touched: the user account
 # and its password, root's password, /project, the hostname, timezone and
 # locale, the sudoers edits (their backups are in /root/*.agentic-bak), and the
 # base packages (git, curl, build tools, Python, the SSH server...) that other
@@ -2669,17 +2729,37 @@ uninstall() {
     AGENTIC_USERS="${AGENTIC_USERS// /}"
     [[ -z "$AGENTIC_USERS" ]] || id "$AGENTIC_USERS" >/dev/null 2>&1 || error "No such user: $AGENTIC_USERS"
   fi
+  # What the first deploy found before it changed anything (see state-before
+  # in the provision script). No file, or "unknown" (a box deployed by an
+  # older version): SSH is left on and packages are handled as before.
+  local SSH_WAS_ON=unknown PKGS_BEFORE="" SFTP_ADDED=no STATE_KNOWN=no KEYS_ADDED=""
+  if [[ -f /etc/agentic/state-before ]]; then
+    SSH_WAS_ON="$(sed -n 's/^SSH_WAS_ON=//p' /etc/agentic/state-before | head -1)"
+    PKGS_BEFORE="$(sed -n 's/^PKGS_BEFORE="\(.*\)"$/\1/p' /etc/agentic/state-before | head -1)"
+    grep -qx 'SFTP_ADDED=yes' /etc/agentic/state-before && SFTP_ADDED=yes
+    [[ "$SSH_WAS_ON" == yes || "$SSH_WAS_ON" == no ]] && STATE_KNOWN=yes
+  fi
+  [[ -s /etc/agentic/ssh-keys-added ]] && KEYS_ADDED="$(cat /etc/agentic/ssh-keys-added)"
   echo ""
   echo -e "${BOLD}Uninstall${NC}: removes what this script set up${AGENTIC_USERS:+ for $AGENTIC_USERS}."
   echo "Always removed: the web UI (CloudCLI), agentic-update/-doctor/-setup-user/-errorlog,"
   echo "the weekly update, /etc/agentic, /usr/local/share/agentic, the root 'claude' stub, the"
   echo "SSH and apt drop-ins, the shell block in .bashrc and the npm install-script setting."
   echo ""
-  local RM_TOOLS=no RM_APT=no RM_DATA=no
+  local RM_TOOLS=no RM_APT=no RM_DATA=no RM_SSH=no RM_KEYS=no
   uninstall_yes "Remove the dev toolchains it installed (Go, Rust, gopls, rust-analyzer, the global npm tools, Playwright and its browsers)?" y && RM_TOOLS=yes
-  uninstall_yes "Remove the apt software it added (Node.js and the NodeSource repo, gh and its repo, Claude Desktop and its repo, clangd, and Cowork's QEMU/KVM stack)? Other software you installed may use them." n && RM_APT=yes
+  uninstall_yes "Remove the apt software it added (Node.js and the NodeSource repo, gh and its repo, Claude Desktop and its repo, clangd, Cowork's QEMU/KVM stack and the gnome-keyring it added; any of them that were installed before the first deploy stay)? Other software you installed may use them." n && RM_APT=yes
   if [[ -n "$AGENTIC_USERS" ]]; then
     uninstall_yes "Delete $AGENTIC_USERS's Claude Code data (~/.claude, ~/.claude.json, the claude install, ~/.cloudcli, the notes card, Agentic-Errors.txt)? This signs Claude out and deletes its settings, plugins and history." n && RM_DATA=yes
+  fi
+  # SSH: only offered when the first deploy found it off, and kept by default,
+  # because turning it off (or taking a key away) can cut off whoever is
+  # running this over SSH right now.
+  if [[ "$SSH_WAS_ON" == no ]]; then
+    uninstall_yes "SSH was off before the first deploy turned it on. Turn it off again? Nobody can log in over SSH afterwards, including you if that's how you're connected now." n && RM_SSH=yes
+  fi
+  if [[ -n "$KEYS_ADDED" ]]; then
+    uninstall_yes "Remove the SSH key the deploy added to authorized_keys (for: $(awk '{print $1}' <<< "$KEYS_ADDED" | sort -u | paste -sd' '))? Logins with that key stop working." n && RM_KEYS=yes
   fi
   echo ""
   echo "Kept: the user account, /project, root's password, hostname/timezone/locale, the"
@@ -2734,9 +2814,11 @@ uninstall() {
   # stays a backslash. Never restart into a config sshd rejects.
   rm -f /etc/ssh/sshd_config.d/00-agentic.conf
   if [[ -f /etc/ssh/sshd_config ]]; then
-    ROOT_LINE="$ssh_orig_root" PW_LINE="$ssh_orig_pw" awk '
+    # The sftp line too, when the deploy is the one that added it.
+    ROOT_LINE="$ssh_orig_root" PW_LINE="$ssh_orig_pw" DROP_SFTP="$SFTP_ADDED" awk '
       /^PermitRootLogin /        && ENVIRON["ROOT_LINE"] != "" { print ENVIRON["ROOT_LINE"]; next }
       /^PasswordAuthentication / && ENVIRON["PW_LINE"]   != "" { print ENVIRON["PW_LINE"];   next }
+      ENVIRON["DROP_SFTP"] == "yes" && $0 == "Subsystem sftp /usr/lib/openssh/sftp-server" { next }
       { print }' /etc/ssh/sshd_config > /etc/ssh/sshd_config.agentic-new \
       && cat /etc/ssh/sshd_config.agentic-new > /etc/ssh/sshd_config
     rm -f /etc/ssh/sshd_config.agentic-new
@@ -2747,6 +2829,41 @@ uninstall() {
     systemctl reload ssh 2>/dev/null || systemctl restart ssh 2>/dev/null || true
   else
     warn "sshd's config test failed after the change; check /etc/ssh/sshd_config before the next restart"
+  fi
+  # SSH itself: off again only if it was off before the first deploy and you
+  # said so above. Sessions already open stay open (sshd only stops listening).
+  if [[ "$RM_SSH" == yes ]]; then
+    systemctl disable --now ssh.socket >/dev/null 2>&1 || true
+    systemctl disable --now ssh.service >/dev/null 2>&1 || true
+    echo "    SSH turned off, as it was before the first deploy (turn it back on with: sudo systemctl enable --now ssh)"
+  elif [[ "$SSH_WAS_ON" == no ]]; then
+    echo "    SSH left on (it was off before the first deploy; turn it off with: sudo systemctl disable --now ssh)"
+  elif [[ "$SSH_WAS_ON" == unknown ]]; then
+    echo "    SSH left on: this box was deployed before the script noted whether SSH was on"
+  fi
+  # The SSH keys the deploy added (only the exact lines it wrote).
+  if [[ "$RM_KEYS" == yes ]]; then
+    local acct key
+    while read -r acct key; do
+      [[ -n "$key" ]] || continue
+      if [[ "$acct" == root ]]; then
+        if [[ -f /root/.ssh/authorized_keys ]]; then
+          K="$key" awk '$0 != ENVIRON["K"]' /root/.ssh/authorized_keys > /root/.ssh/authorized_keys.agentic-new \
+            && cat /root/.ssh/authorized_keys.agentic-new > /root/.ssh/authorized_keys
+          rm -f /root/.ssh/authorized_keys.agentic-new
+        fi
+      else
+        u="$acct"
+        id "$u" >/dev/null 2>&1 || continue
+        h="$(getent passwd "$u" | cut -d: -f6)"
+        # As the user, like the deploy wrote it.
+        as_claude_user env K="$key" sh -c 'f="$1/.ssh/authorized_keys"; [ -f "$f" ] && [ ! -L "$f" ] || exit 0
+          awk "$2" "$f" > "$f.agentic-new" && cat "$f.agentic-new" > "$f"; rm -f "$f.agentic-new"' \
+          sh "$h" '$0 != ENVIRON["K"]' \
+          || warn "Couldn't remove the deploy's key from $h/.ssh/authorized_keys; remove it by hand."
+      fi
+      echo "    removed the deploy's SSH key from $acct's authorized_keys"
+    done <<< "$KEYS_ADDED"
   fi
   # The shell block, from root's .bashrc and (as them) the user's. The block
   # runs from its marker line to its closing "cd /project" line. The first awk
@@ -2798,8 +2915,15 @@ uninstall() {
       npm uninstall -g --no-fund --no-audit --loglevel=error \
         typescript ts-node eslint prettier typescript-language-server pyright playwright || true
     fi
-    for p in claude-desktop gh nodejs clangd qemu-system-x86 qemu-system-arm ovmf qemu-efi-aarch64 virtiofsd cpu-checker; do
-      dpkg -s "$p" >/dev/null 2>&1 && pkgs+=("$p")
+    # Packages that were installed before the first deploy stay. The desktop
+    # keyring is only taken out when the deploy is known to have added it
+    # (never on a box deployed before that was noted: GNOME's login needs it).
+    local candidates=(claude-desktop gh nodejs clangd qemu-system-x86 qemu-system-arm ovmf qemu-efi-aarch64 virtiofsd cpu-checker)
+    [[ "$STATE_KNOWN" == yes ]] && candidates+=(gnome-keyring libpam-gnome-keyring)
+    for p in "${candidates[@]}"; do
+      dpkg -s "$p" >/dev/null 2>&1 || continue
+      if [[ " $PKGS_BEFORE " == *" $p "* ]]; then echo "    keeping $p (it was installed before the first deploy)"; continue; fi
+      pkgs+=("$p")
     done
     if [[ ${#pkgs[@]} -gt 0 ]]; then
       apt-get purge -y -qq "${pkgs[@]}" || warn "some packages didn't uninstall: ${pkgs[*]}"
@@ -2844,6 +2968,9 @@ Usage: sudo bash Claude_Code_Lubuntu_Deployer.sh [--uninstall | --help]
   --uninstall    Removes what this script set up. Asks before removing toolchains,
                  apt software or the Claude user's data; keeps the user account.
   --help, -h     Show this text.
+
+Runs on Lubuntu, Kubuntu or Ubuntu (GNOME) 24.04+. To build such a desktop VM on
+Proxmox first, see https://github.com/solchjg/ubuntu-proxmox-vm-install (ubuntu-vm.sh).
 USAGE
 }
 

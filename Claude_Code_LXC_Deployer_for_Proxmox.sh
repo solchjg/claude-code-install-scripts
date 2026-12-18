@@ -203,6 +203,22 @@ ask_webui_bind() {   # $1 = what "local" means here, e.g. "this machine"
   done
 }
 
+# id_is_free <id>: true when no VM or container in the cluster has this ID.
+# `pvesh get /cluster/nextid --vmid N` checks the whole cluster (VMs too) and
+# fails when N is taken or out of range. If pvesh itself can't answer, fall
+# back to the cluster's VM list and to pct/qm on this node.
+id_is_free() {
+  local id="$1"
+  if pvesh get /cluster/nextid >/dev/null 2>&1; then
+    pvesh get /cluster/nextid --vmid "$id" >/dev/null 2>&1
+    return
+  fi
+  if [[ -r /etc/pve/.vmlist ]] && grep -q "\"$id\":" /etc/pve/.vmlist; then
+    return 1
+  fi
+  ! pct status "$id" &>/dev/null && ! qm status "$id" &>/dev/null
+}
+
 # Asks everything up front (nothing is created until "Proceed? y"), so the rest
 # of the run is unattended. Sets the CT_* globals used by every later step.
 get_config() {
@@ -216,11 +232,22 @@ get_config() {
   echo -e "${BOLD}Container Configuration${NC}"
   echo "─────────────────────────────────────────────────"
 
-  read -rp "Container ID [$next_id]: " CT_ID
-  CT_ID="${CT_ID:-$next_id}"
-  [[ "$CT_ID" =~ ^[0-9]+$ ]] || error "Container ID must be a number."
-  # Refuse an ID that is already taken (pct create would fail later anyway).
-  pct status "$CT_ID" &>/dev/null && error "Container ID $CT_ID already exists."
+  # Ask until the ID is a number that no VM or container anywhere in the
+  # cluster uses, so a clash is caught here and not by pct create after
+  # "Proceed? y".
+  local id_try
+  for id_try in 1 2 3 4 5; do
+    read -rp "Container ID [$next_id]: " CT_ID
+    CT_ID="${CT_ID:-$next_id}"
+    if [[ ! "$CT_ID" =~ ^[0-9]+$ ]]; then
+      warn "Container ID must be a number."
+    elif ! id_is_free "$CT_ID"; then
+      warn "ID $CT_ID is already used by a VM or container (or is outside the allowed range). Pick another."
+    else
+      break
+    fi
+    [[ $id_try -lt 5 ]] || error "No usable container ID after 5 tries; nothing was created."
+  done
 
   read -rp "Hostname [claude-code]: " CT_HOSTNAME
   CT_HOSTNAME="${CT_HOSTNAME:-claude-code}"
@@ -412,15 +439,17 @@ create_container() {
     net_str+=",ip=$CT_IP,gw=$CT_GW"
   fi
 
-  # Build pct create command. nesting=1 is what Proxmox recommends for current
-  # systemd in an unprivileged container (without it some systemd services fail).
+  # Build pct create command. No --password: anything on a command line can be
+  # read by every process on the host (ps, /proc/*/cmdline), so start_container
+  # sets root's password through stdin instead. nesting=1 is what Proxmox
+  # recommends for current systemd in an unprivileged container (without it
+  # some systemd services fail).
   # No Docker in this build, so no keyctl and no AppArmor exception: the
   # container keeps Proxmox's default AppArmor profile.
   # shellcheck disable=SC2054  # the commas in --features are pct syntax, not array separators
   local cmd=(
     pct create "$CT_ID" "$TEMPLATE_PATH"
     --hostname "$CT_HOSTNAME"
-    --password "$CT_PASSWORD"
     --cores "$CT_CORES"
     --memory "$CT_RAM"
     --swap "$CT_SWAP"
@@ -447,6 +476,14 @@ start_container() {
   info "Starting container $CT_ID..."
   pct start "$CT_ID"
   sleep 3
+
+  # Set root's password first, so the console login works even if the network
+  # wait below fails. printf is a bash builtin, so the password goes down a pipe
+  # into chpasswd's stdin and never appears on a command line, in the log
+  # (stdin isn't logged) or in a file.
+  info "Setting the container's root password..."
+  printf 'root:%s\n' "$CT_PASSWORD" | pct exec "$CT_ID" -- chpasswd \
+    || error "Could not set the root password in container $CT_ID."
 
   info "Waiting for network (DNS + outbound HTTPS to github.com)..."
   # Test what provisioning actually needs — name resolution and an outbound TCP

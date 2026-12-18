@@ -25,13 +25,15 @@ One Lubuntu 26.04 machine per person, with Claude Code running as one normal use
 
 ## Before you run the script
 
-1. **Install Lubuntu 26.04** and create your own account in the installer. That account is the natural choice for the Claude user, because it's the one the desktop logs in as.
+1. **Install Lubuntu 26.04** and create your own account in the installer. That account is the natural choice for the Claude user, because it's the one the desktop logs in as. Kubuntu and Ubuntu (GNOME) work too: the script says which flavour it found, and Claude Desktop keeps its sign-in in KDE Wallet or GNOME Keyring there. On Ubuntu's GNOME, which has no X11 session, Claude Desktop's Quick Entry hotkey may not work.
 2. **Turn on hardware virtualization** in the BIOS/UEFI setup (Intel VT-x or AMD-V, sometimes called "SVM Mode"). Cowork needs it. On a Proxmox VM, see the next section instead.
 3. **Run the script** from a terminal on the machine: `sudo bash Claude_Code_Lubuntu_Deployer.sh`. It asks all its questions first and changes nothing until you answer "Proceed? y".
 
 The script checks for hardware virtualization before it starts. If it's missing, you get a warning and the install continues: Chat and Code work, and Cowork starts working as soon as virtualization is turned on. You don't need to run the script again.
 
 ## Running in a Proxmox VM
+
+To build the VM, use `ubuntu-vm.sh` from [`solchjg/ubuntu-proxmox-vm-install`](https://github.com/solchjg/ubuntu-proxmox-vm-install). It makes Ubuntu (GNOME), Lubuntu or Kubuntu desktop VMs on Proxmox, and this script runs in any of them.
 
 The script runs unchanged in a Proxmox Lubuntu VM, because to the script a VM looks like a normal Lubuntu machine. What needs changing is the VM's settings in Proxmox.
 
@@ -154,11 +156,13 @@ Run `sudo bash Claude_Code_Lubuntu_Deployer.sh --uninstall`. It asks its questio
 
 | Part | What happens |
 | --- | --- |
-| Web UI, the agentic-* tools, the weekly update, /etc/agentic, /usr/local/share/agentic, the root `claude` stub, the SSH and apt drop-ins, the shell block in .bashrc, the npm install-script setting | Always removed. The two SSH lines the script edited in sshd_config go back to how they were before the first deploy (on a box deployed before this version, to the OS defaults: root by key only, passwords allowed for everyone else). If you removed the shell block's closing `cd /project` line from a .bashrc, that file is left alone and the uninstall tells you to remove the block by hand |
+| Web UI, the agentic-* tools, the weekly update, /etc/agentic, /usr/local/share/agentic, the root `claude` stub, the SSH and apt drop-ins, the shell block in .bashrc, the npm install-script setting | Always removed. The two SSH lines the script edited in sshd_config go back to how they were before the first deploy (on a box deployed before this version, to the OS defaults: root by key only, passwords allowed for everyone else), and the `Subsystem sftp` line goes too if the deploy added it. If you removed the shell block's closing `cd /project` line from a .bashrc, that file is left alone and the uninstall tells you to remove the block by hand |
 | Go, Rust, gopls, rust-analyzer, the global npm tools, Playwright and its browsers | Asked; the default is yes |
-| Node.js, gh, Claude Desktop, clangd, Cowork's QEMU/KVM stack and their apt repositories | Asked; the default is no, because other software may use them |
+| Node.js, gh, Claude Desktop, clangd, Cowork's QEMU/KVM stack, the gnome-keyring packages the script added, and their apt repositories | Asked; the default is no, because other software may use them. Packages that were already installed before the first deploy are kept (on a box deployed before the script noted this, gnome-keyring is always kept) |
 | The Claude user's Claude data (~/.claude, the claude install, ~/.cloudcli, the notes card, Agentic-Errors.txt) | Asked; the default is no. Deleting it signs Claude out and removes its settings, plugins and history |
-| The user account, /project, root's password, hostname, timezone, the SSH server, base packages, group memberships and the sudoers edits | Kept. The sudoers backups stay in `/root/*.agentic-bak` |
+| SSH, if it was off before the first deploy (the script turned it on; Lubuntu doesn't ship an SSH server) | Asked; the default is no, so SSH stays on. Turning it off stops new SSH logins, including yours if you're running the uninstall over SSH. A box deployed before the script noted SSH's state keeps SSH on |
+| The SSH key you gave at deploy, in root's and the user's authorized_keys | Asked when the deploy added one; the default is no, so the key keeps working |
+| The user account, /project, root's password, hostname, timezone, the SSH server package, base packages, group memberships and the sudoers edits | Kept. The sudoers backups stay in `/root/*.agentic-bak` |
 
 Log out and back in afterwards, so your shells drop the old PATH and settings.
 
