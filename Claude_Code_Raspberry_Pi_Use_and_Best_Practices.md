@@ -34,7 +34,7 @@ The comment block at the top of each script has a "Where things live" list of ev
 4. **Create your own account** in Raspberry Pi Imager or the first-boot wizard. That account is the natural choice for the Claude user, because it's the one the desktop logs in as.
 5. **Run the script** from a terminal on the Pi: `sudo bash Claude_Code_Raspberry_Pi_5_Deployer.sh` (or the Pi 4 one). It asks all its questions first and changes nothing until you answer "Proceed? y".
 
-The script asks for the hostname, timezone, root password, whether root may use SSH with a key only (the default) or with its password too, the Claude user, optional ntfy alerts, whether to install Claude Desktop, and whether the web UI is reachable from the Pi only (the default) or from your LAN. The Pi 5 script also asks for the memory profile, the web UI and the 4K-page kernel; the Pi 4 script asks about its boot tuning instead. Both are safe to run again: existing users, settings and shell blocks are kept and installed parts are skipped.
+The script asks for the hostname, timezone, root password, whether root may use SSH with a key only (the default) or with its password too, the Claude user, optional ntfy alerts, whether to install Claude Desktop, and whether the web UI is reachable from the Pi only (the default) or from your LAN. The Pi 5 script also asks for the memory profile, the web UI and the 4K-page kernel; the Pi 4 script asks about its boot tuning instead. Both are safe to run again: existing users, settings and shell blocks are kept and installed parts are skipped. Where cloud-init is installed (Ubuntu for the Pi, and images set up through it), the script also adds `/etc/cloud/cloud.cfg.d/zz-agentic-preserve-hostname.cfg` with `preserve_hostname: true`, so cloud-init doesn't put its own hostname back at the next boot.
 
 ## Pi 5 memory profiles (4gb and 8gb)
 
@@ -172,13 +172,15 @@ Run `sudo bash Claude_Code_Raspberry_Pi_5_Deployer.sh --uninstall` (or the same 
 
 | Part | What happens |
 | --- | --- |
-| Web UI, the agentic-* tools, the weekly update, /etc/agentic, /usr/local/share/agentic, the root `claude` stub, the SSH and apt drop-ins, the shell block in .bashrc, the npm install-script setting | Always removed. The two SSH lines the script edited in sshd_config go back to how they were before the first deploy (on a box deployed before this version, to the OS defaults: root by key only, passwords allowed for everyone else). If you removed the shell block's closing `cd /project` line from a .bashrc, that file is left alone and the uninstall tells you to remove the block by hand |
+| Web UI, the agentic-* tools, the weekly update, /etc/agentic, /usr/local/share/agentic, the root `claude` stub, the SSH, apt and cloud-init drop-ins, the shell block in .bashrc, the npm install-script setting | Always removed. The two SSH lines the script edited in sshd_config go back to how they were before the first deploy (on a box deployed before this version, to the OS defaults: root by key only, passwords allowed for everyone else), and the `Subsystem sftp` line goes too if the deploy added it. Without the cloud-init drop-in, cloud-init may set the hostname from its own settings again at the next boot. If you removed the shell block's closing `cd /project` line from a .bashrc, that file is left alone and the uninstall tells you to remove the block by hand |
 | Go, Rust, gopls, rust-analyzer, the global npm tools, Playwright and its browsers | Asked; the default is yes |
-| Node.js, gh, Claude Desktop, clangd and their apt repositories | Asked; the default is no, because other software may use them |
+| Node.js, gh, Claude Desktop, clangd and their apt repositories | Asked; the default is no, because other software may use them. Packages that were already installed before the first deploy are kept |
 | The memory tuning (zram-tools swap, kernel memory settings, the rpi-swap size) | Asked; the default is yes. Applies after a reboot |
 | The config.txt change (Pi 4 `arm_boost`, Pi 5 4K-page kernel) | Asked when present; the default is yes. config.txt is backed up first, and the change applies after a reboot |
 | The Claude user's Claude data (~/.claude, the claude install, ~/.cloudcli, the notes card, Agentic-Errors.txt) | Asked; the default is no. Deleting it signs Claude out and removes its settings, plugins and history |
-| The user account, /project, root's password, hostname, timezone, the SSH server, base packages, group memberships and the sudoers edits | Kept. The sudoers backups stay in `/root/*.agentic-bak` |
+| SSH, if it was off before the first deploy (the script turned it on) | Asked; the default is no, so SSH stays on. Turning it off stops new SSH logins, including yours if you're running the uninstall over SSH. A box deployed before the script noted SSH's state keeps SSH on |
+| The SSH key you gave at deploy, in root's and the user's authorized_keys | Asked when the deploy added one; the default is no, so the key keeps working |
+| The user account, /project, root's password, hostname, timezone, the SSH server package, base packages, group memberships and the sudoers edits | Kept. The sudoers backups stay in `/root/*.agentic-bak` |
 
 Log out and back in afterwards, so your shells drop the old PATH and settings.
 

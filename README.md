@@ -31,7 +31,7 @@ piping it straight into `sudo bash`. Then run it with the command in the table.
 | Script | What it's for | Run |
 | --- | --- | --- |
 | `Claude_Code_LXC_Deployer_for_Proxmox.sh` | Creates an unprivileged Ubuntu 26.04 LXC container (no Docker) on a Proxmox host with the toolchains, Claude Code, the web UI and the update/health tools. Run on the Proxmox host. | `bash Claude_Code_LXC_Deployer_for_Proxmox.sh` |
-| `Claude_Code_Lubuntu_Deployer.sh` | Sets up a Lubuntu 26.04 desktop PC (bare metal or VM) with Claude Code, Claude Desktop (Chat, Code and Cowork) and the dev tools. No containers. To make the Lubuntu VM on Proxmox first, see [`solchjg/lubuntu-proxmox-vm-install`](https://github.com/solchjg/lubuntu-proxmox-vm-install). | `sudo bash Claude_Code_Lubuntu_Deployer.sh` |
+| `Claude_Code_Lubuntu_Deployer.sh` | Sets up a Lubuntu 26.04 desktop PC (bare metal or VM) with Claude Code, Claude Desktop (Chat, Code and Cowork) and the dev tools. No containers. Kubuntu and Ubuntu (GNOME) work too. To make the VM on Proxmox first (Ubuntu, Lubuntu or Kubuntu), use `ubuntu-vm.sh` from [`solchjg/ubuntu-proxmox-vm-install`](https://github.com/solchjg/ubuntu-proxmox-vm-install). | `sudo bash Claude_Code_Lubuntu_Deployer.sh` |
 | `Claude_Code_Raspberry_Pi_5_Deployer.sh` | Sets up a Raspberry Pi 5 (4 GB or 8 GB) on 64-bit Raspberry Pi OS or Ubuntu Desktop with Claude Code, Claude Desktop and the dev tools. | `sudo bash Claude_Code_Raspberry_Pi_5_Deployer.sh` |
 | `Claude_Code_Raspberry_Pi_4_Deployer.sh` | The Raspberry Pi 4 Model B (8 GB) variant of the Pi 5 deployer, tuned for the Pi 4's boot settings, throttling and slower CPU. | `sudo bash Claude_Code_Raspberry_Pi_4_Deployer.sh` |
 
@@ -58,8 +58,10 @@ deployers stay single files, so downloading one still works as above.
 Run the same script with `--uninstall`, for example
 `sudo bash Claude_Code_Lubuntu_Deployer.sh --uninstall`. On Lubuntu and the Pis
 it removes what the script set up, asking before it removes the toolchains,
-the apt software or the Claude user's data. The user account and /project are
-always kept. The LXC version deletes the whole container after you type its
+the apt software or the Claude user's data. Software that was installed
+before the first deploy stays. If SSH was off before the first deploy, it
+asks whether to turn it off again (default: leave it on). The user account
+and /project are always kept. The LXC version deletes the whole container after you type its
 ID a second time. `--help` lists the options; any other option is refused.
 
 ## Guides
