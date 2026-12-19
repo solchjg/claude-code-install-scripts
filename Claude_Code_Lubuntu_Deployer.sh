@@ -375,6 +375,63 @@ ask_webui_bind() {   # $1 = what "local" means here, e.g. "this machine"
 # Asks everything up front (nothing is changed until "Proceed? y"), so the rest
 # of the run is unattended. Sets the HOST_* / CT_* globals used by every later
 # step (CT_* names kept from the Proxmox deployer so the shared parts line up).
+# The Embedded AI Harness (optional): Claude builds, flashes and tests ESP32
+# firmware on a Raspberry Pi testbench. Sets CT_HARNESS*; agentic-harness
+# (written by the provision script) does the work. A re-run offers the
+# settings in /etc/agentic/harness.conf as the defaults.
+ask_harness() {
+  local def="N" ans
+  CT_HARNESS="no" CT_HARNESS_REPO="https://github.com/SensorsIot/Embedded-AI-Harness.git"
+  CT_HARNESS_BENCH="" CT_HARNESS_IDF="yes" CT_HARNESS_IDF_VERSION="v6.0.2"
+  CT_HARNESS_IDF_TARGETS="esp32,esp32c3,esp32c6,esp32s3" CT_HARNESS_PIO="yes"
+  if [[ -f /etc/agentic/harness.conf ]]; then
+    local HARNESS_REPO="" HARNESS_BENCH="" HARNESS_IDF="" HARNESS_IDF_VERSION="" HARNESS_IDF_TARGETS="" HARNESS_PIO=""
+    # shellcheck disable=SC1091
+    source /etc/agentic/harness.conf
+    def="Y"
+    CT_HARNESS_REPO="${HARNESS_REPO:-$CT_HARNESS_REPO}" CT_HARNESS_BENCH="$HARNESS_BENCH"
+    CT_HARNESS_IDF="${HARNESS_IDF:-$CT_HARNESS_IDF}" CT_HARNESS_IDF_VERSION="${HARNESS_IDF_VERSION:-$CT_HARNESS_IDF_VERSION}"
+    CT_HARNESS_IDF_TARGETS="${HARNESS_IDF_TARGETS:-$CT_HARNESS_IDF_TARGETS}" CT_HARNESS_PIO="${HARNESS_PIO:-$CT_HARNESS_PIO}"
+  fi
+  echo ""
+  echo "The Embedded AI Harness lets Claude write, build, flash and test ESP32 firmware on"
+  echo "a Raspberry Pi testbench (github.com/SensorsIot/Embedded-AI-Harness)."
+  read -rp "Set up the Embedded AI Harness? [$([[ $def == Y ]] && echo Y/n || echo y/N)]: " ans
+  ans="${ans:-$def}"
+  [[ "$ans" =~ ^[Yy] ]] || return 0
+  CT_HARNESS="yes"
+  read -rp "Harness repo to clone (your fork, or the original) [$CT_HARNESS_REPO]: " ans
+  CT_HARNESS_REPO="${ans:-$CT_HARNESS_REPO}"
+  [[ "$CT_HARNESS_REPO" =~ ^(https://|git@)[^[:space:]]+$ ]] || error "Not a git URL: $CT_HARNESS_REPO"
+  read -rp "Testbench IP address (Enter = set it later with: sudo agentic-harness --bench IP)${CT_HARNESS_BENCH:+ [$CT_HARNESS_BENCH]}: " ans
+  CT_HARNESS_BENCH="${ans:-$CT_HARNESS_BENCH}"
+  [[ -z "$CT_HARNESS_BENCH" || "$CT_HARNESS_BENCH" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ ]] \
+    || error "Not an IP address or host name: $CT_HARNESS_BENCH"
+  echo "Firmware is normally built in GitHub Actions; local builds need a toolchain here."
+  echo "ESP-IDF takes about 3 GB; PlatformIO downloads its ESP32 platform (about 1.5 GB) on the first build."
+  local cur="n"
+  [[ $CT_HARNESS_IDF == yes && $CT_HARNESS_PIO == yes ]] && cur="b"
+  [[ $CT_HARNESS_IDF == yes && $CT_HARNESS_PIO != yes ]] && cur="i"
+  [[ $CT_HARNESS_IDF != yes && $CT_HARNESS_PIO == yes ]] && cur="p"
+  read -rp "Local builds: ESP-IDF (i), PlatformIO (p), both (b) or none (n)? [$cur]: " ans
+  case "${ans:-$cur}" in
+    [Ii]*) CT_HARNESS_IDF="yes" CT_HARNESS_PIO="no" ;;
+    [Pp]*) CT_HARNESS_IDF="no"  CT_HARNESS_PIO="yes" ;;
+    [Bb]*) CT_HARNESS_IDF="yes" CT_HARNESS_PIO="yes" ;;
+    [Nn]*) CT_HARNESS_IDF="no"  CT_HARNESS_PIO="no" ;;
+    *) error "Answer i, p, b or n." ;;
+  esac
+  if [[ "$CT_HARNESS_IDF" == yes ]]; then
+    read -rp "ESP-IDF version (match your CI's esp_idf_version) [$CT_HARNESS_IDF_VERSION]: " ans
+    CT_HARNESS_IDF_VERSION="${ans:-$CT_HARNESS_IDF_VERSION}"
+    [[ "$CT_HARNESS_IDF_VERSION" =~ ^v[0-9]+(\.[0-9]+){1,2}$ ]] || error "ESP-IDF versions look like v6.0.2: $CT_HARNESS_IDF_VERSION"
+    read -rp "ESP-IDF targets (comma-separated, or all) [$CT_HARNESS_IDF_TARGETS]: " ans
+    CT_HARNESS_IDF_TARGETS="${ans:-$CT_HARNESS_IDF_TARGETS}"
+    [[ "$CT_HARNESS_IDF_TARGETS" =~ ^[a-z0-9]+(,[a-z0-9]+)*$ ]] || error "Targets look like esp32,esp32c3: $CT_HARNESS_IDF_TARGETS"
+  fi
+  return 0
+}
+
 get_config() {
   echo ""
   echo -e "${BOLD}Machine Configuration${NC}"
@@ -574,6 +631,8 @@ get_config() {
     [[ "$CT_DESKTOP" =~ ^[Yy] ]] && CT_DESKTOP="yes" || CT_DESKTOP="no"
   fi
 
+  ask_harness
+
   ask_webui_bind "this machine"
 
   echo ""
@@ -594,6 +653,11 @@ get_config() {
   echo "  Alerts:    Agentic-Errors.txt$([[ -n "$CT_NTFY_TOPIC" ]] && echo " + ntfy push to $CT_NTFY_TOPIC$([[ -n "$CT_NTFY_TOKEN" ]] && echo ' (with token)')")"
   echo "  Desktop:   Claude Desktop $([[ $CT_DESKTOP == yes ]] && echo 'yes (Chat + Code + Cowork)' || echo no)"
   [[ "$CT_DESKTOP" == yes ]] && echo "  Cowork VM: $VIRT_NOTE"
+  if [[ "$CT_HARNESS" == yes ]]; then
+    echo "  Harness:   Embedded AI Harness, bench ${CT_HARNESS_BENCH:-not set yet}; local builds: $( { [[ $CT_HARNESS_IDF == yes ]] && echo -n "ESP-IDF $CT_HARNESS_IDF_VERSION ($CT_HARNESS_IDF_TARGETS) "; [[ $CT_HARNESS_PIO == yes ]] && echo -n "PlatformIO"; } )$([[ $CT_HARNESS_IDF != yes && $CT_HARNESS_PIO != yes ]] && echo none)"
+  else
+    echo "  Harness:   no"
+  fi
   echo "  Containers: none (no Docker, no LXC)"
   echo "─────────────────────────────────────────────────"
   echo ""
@@ -1773,6 +1837,239 @@ PRIMARY_HOME="$(getent passwd "$AGENTIC_PRIMARY" | cut -d: -f6)"
 PRIMARY_CLAUDE="$PRIMARY_HOME/.local/bin/claude"
 [ -x "$PRIMARY_CLAUDE" ] || PRIMARY_CLAUDE="$PRIMARY_HOME/.claude/bin/claude"
 
+echo ">>> Installing agentic-harness (Embedded AI Harness tool)..."
+# Always installed, so the harness can be added later: it does nothing until
+# /etc/agentic/harness.conf exists (written below when you chose the harness).
+cat > /usr/local/bin/agentic-harness << 'HARNESS'
+#!/usr/bin/env bash
+# agentic-harness: set up, update or reconfigure the Embedded AI Harness
+# (github.com/SensorsIot/Embedded-AI-Harness) for the box's Claude user:
+#   - the harness repo, cloned to ~/Embedded-AI-Harness
+#   - its Claude Code skills, copied to ~/.claude/skills
+#   - the testbench MCP server, registered with Claude Code (user scope)
+#   - BENCH and SERIAL_PI for the skills, in ~/.config/agentic-harness.env
+#   - local firmware builds, if chosen: ESP-IDF in /opt/esp-idf (its tools in
+#     ~/.espressif), PlatformIO (pipx) and PlatformIO's udev rules
+#   - esptool (pipx), and the dialout and plugdev groups for USB serial
+# Settings: /etc/agentic/harness.conf, written by the deployer.
+#
+#   sudo agentic-harness              set up or repair, from harness.conf
+#   sudo agentic-harness --update     pull the repo, refresh the skills, upgrade
+#                                     PlatformIO and esptool (agentic-update runs it)
+#   sudo agentic-harness --bench IP   change the testbench address
+#                                     (--bench "" removes the MCP server)
+set -euo pipefail
+[ "$(id -u)" -eq 0 ] || exec sudo "$0" "$@"
+CONF=/etc/agentic/harness.conf
+usage() { sed -n '2,19p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-1}"; }
+MODE=setup NEWBENCH=""
+case "${1:-}" in
+  "") ;;
+  --update) MODE=update ;;
+  --bench) [ $# -ge 2 ] || usage; MODE=bench; NEWBENCH="$2" ;;
+  -h|--help) usage 0 ;;
+  *) usage ;;
+esac
+AGENTIC_PRIMARY=""
+[ -f /etc/agentic/users.conf ] && source /etc/agentic/users.conf
+HARNESS_REPO="https://github.com/SensorsIot/Embedded-AI-Harness.git"
+HARNESS_BENCH="" HARNESS_IDF="no" HARNESS_IDF_VERSION="v6.0.2"
+HARNESS_IDF_TARGETS="esp32,esp32c3,esp32c6,esp32s3" HARNESS_PIO="no"
+if [ ! -f "$CONF" ]; then
+  echo "agentic-harness: the Embedded AI Harness isn't set up on this box ($CONF is missing)." >&2
+  echo "Rerun the deployer and answer yes to the Embedded AI Harness question." >&2
+  exit 1
+fi
+source "$CONF"
+u="$AGENTIC_PRIMARY"
+if [ -z "$u" ] || ! id "$u" >/dev/null 2>&1; then
+  echo "agentic-harness: no Claude user in /etc/agentic/users.conf" >&2; exit 1
+fi
+h="$(getent passwd "$u" | cut -d: -f6)"
+# Everything in the user's home is written as the user (see agentic-setup-user).
+as_user() {
+  ( cd "$h" && runuser -u "$u" -- env -i HOME="$h" USER="$u" LOGNAME="$u" LANG=en_US.UTF-8 \
+      PATH="$h/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" "$@" )
+}
+CLAUDE_BIN="$h/.local/bin/claude"
+[ -x "$CLAUDE_BIN" ] || CLAUDE_BIN="$h/.claude/bin/claude"
+REPO_DIR="$h/Embedded-AI-Harness"
+ENV_FILE="$h/.config/agentic-harness.env"
+BASHRC_LINE='[ -f ~/.config/agentic-harness.env ] && . ~/.config/agentic-harness.env  # Embedded AI Harness'
+
+write_conf() {
+  ( umask 022
+    { echo "# Embedded AI Harness settings, read by agentic-harness."
+      echo "# Change the bench with: sudo agentic-harness --bench IP"
+      printf 'HARNESS_REPO=%q\n' "$HARNESS_REPO"
+      printf 'HARNESS_BENCH=%q\n' "$HARNESS_BENCH"
+      printf 'HARNESS_IDF=%q\n' "$HARNESS_IDF"
+      printf 'HARNESS_IDF_VERSION=%q\n' "$HARNESS_IDF_VERSION"
+      printf 'HARNESS_IDF_TARGETS=%q\n' "$HARNESS_IDF_TARGETS"
+      printf 'HARNESS_PIO=%q\n' "$HARNESS_PIO"
+    } > "$CONF.new" && mv "$CONF.new" "$CONF" )
+}
+
+sync_repo() {
+  echo ">>> [harness] Repo: $HARNESS_REPO -> $REPO_DIR"
+  if [ -d "$REPO_DIR/.git" ]; then
+    as_user git -C "$REPO_DIR" pull --ff-only -q \
+      || echo "    [WARN] could not update $REPO_DIR (local changes or another branch?); kept as it is"
+  elif [ -e "$REPO_DIR" ]; then
+    echo "    [WARN] $REPO_DIR exists but isn't a git clone; left alone"
+    return 1
+  else
+    as_user git clone -q "$HARNESS_REPO" "$REPO_DIR"
+  fi
+}
+
+# Each skill folder is copied over ~/.claude/skills/<name> (files the repo
+# doesn't have are kept). The names are recorded for the uninstall.
+copy_skills() {
+  local s name names=""
+  echo ">>> [harness] Skills -> $h/.claude/skills"
+  if [ ! -d "$REPO_DIR/.claude/skills" ]; then
+    echo "    [WARN] the repo has no .claude/skills folder"; return 0
+  fi
+  as_user install -d "$h/.claude/skills"
+  for s in "$REPO_DIR"/.claude/skills/*/; do
+    s="${s%/}"; name="$(basename "$s")"
+    as_user install -d "$h/.claude/skills/$name"
+    as_user cp -r "$s/." "$h/.claude/skills/$name/"
+    names="$names $name"
+  done
+  as_user sh -c 'printf "%s\n" $2 > "$1"' sh "$h/.claude/skills/.agentic-harness-skills" "$names"
+  echo "    $(echo $names | wc -w) skills:$names"
+}
+
+# BENCH / SERIAL_PI for the skills, and the testbench MCP server for Claude
+# Code. The bench's HTTP API is on port 8080.
+set_bench() {
+  local url
+  echo ">>> [harness] Testbench: ${HARNESS_BENCH:-not set}"
+  as_user install -d "$h/.config"
+  {
+    echo "# Written by agentic-harness (Embedded AI Harness). Change with: sudo agentic-harness --bench IP"
+    if [ -n "$HARNESS_BENCH" ]; then printf 'export BENCH=%q SERIAL_PI=%q\n' "$HARNESS_BENCH" "$HARNESS_BENCH"; fi
+    if [ "$HARNESS_IDF" = yes ]; then echo "alias get_idf='. /opt/esp-idf/export.sh'"; fi
+  } | as_user sh -c 'cat > "$1"' sh "$ENV_FILE"
+  as_user sh -c 'grep -qF "$1" "$2" 2>/dev/null || printf "%s\n" "$1" >> "$2"' sh "$BASHRC_LINE" "$h/.bashrc"
+  if [ ! -x "$CLAUDE_BIN" ]; then
+    echo "    [WARN] Claude Code not found for $u; the MCP server isn't registered"; return 0
+  fi
+  as_user "$CLAUDE_BIN" mcp remove testbench --scope user >/dev/null 2>&1 || true
+  if [ -z "$HARNESS_BENCH" ]; then
+    echo "    no bench address: set one later with  sudo agentic-harness --bench IP"
+    return 0
+  fi
+  url="http://${HARNESS_BENCH}:8080"
+  if as_user "$CLAUDE_BIN" mcp add testbench --scope user --env "TESTBENCH_URL=$url" \
+       -- python3 "$REPO_DIR/mcp/testbench_mcp.py" >/dev/null; then
+    echo "    testbench MCP server registered for $u ($url)"
+  else
+    echo "    [WARN] could not register the testbench MCP server"
+  fi
+  if curl -fsS -m 5 "$url/api/devices" >/dev/null 2>&1; then
+    echo "    the bench answers at $url"
+  else
+    echo "    [NOTE] no answer from $url yet (bench off, wrong address, or a firewall such as pfSense blocking ports 8080 and 4001+)"
+  fi
+}
+
+apt_prereqs() {
+  echo ">>> [harness] Packages (ESP-IDF prerequisites, pipx)..."
+  apt-get install -y -qq git wget curl flex bison gperf python3 python3-pip python3-venv \
+    cmake ninja-build ccache libffi-dev libssl-dev dfu-util libusb-1.0-0 pipx
+}
+
+# ESP-IDF in /opt/esp-idf, where the esp-idf-handling skill looks first; owned
+# by the user so idf.py and the component manager can write there. install.sh
+# puts the compilers and the Python env in ~/.espressif. The version stays
+# pinned (agentic-update leaves it alone): match the one your CI uses.
+install_idf() {
+  local have
+  echo ">>> [harness] ESP-IDF $HARNESS_IDF_VERSION (targets: $HARNESS_IDF_TARGETS) -> /opt/esp-idf"
+  if [ -d /opt/esp-idf/.git ]; then
+    have="$(as_user git -C /opt/esp-idf describe --tags --exact-match 2>/dev/null || echo unknown)"
+    [ "$have" = "$HARNESS_IDF_VERSION" ] \
+      || echo "    [NOTE] /opt/esp-idf is $have, not $HARNESS_IDF_VERSION; kept. To switch: delete /opt/esp-idf and ~/.espressif, then sudo agentic-harness"
+  elif [ -e /opt/esp-idf ] && [ -n "$(ls -A /opt/esp-idf 2>/dev/null)" ]; then
+    echo "    [WARN] /opt/esp-idf exists but isn't a git clone; ESP-IDF skipped"; return 1
+  else
+    install -d -o "$u" -g "$u" /opt/esp-idf
+    as_user git clone -q -b "$HARNESS_IDF_VERSION" --recursive --depth 1 --shallow-submodules \
+      https://github.com/espressif/esp-idf.git /opt/esp-idf
+  fi
+  as_user /opt/esp-idf/install.sh "$HARNESS_IDF_TARGETS"
+  echo "    ready: run  get_idf  (or . /opt/esp-idf/export.sh) in a new shell, then idf.py"
+}
+
+pipx_tool() {  # pipx_tool <package>: install, or upgrade if it's there
+  if as_user pipx list --short 2>/dev/null | grep -q "^$1 "; then
+    as_user pipx upgrade "$1" >/dev/null 2>&1 || echo "    [WARN] pipx upgrade $1 failed"
+  else
+    as_user pipx install "$1" >/dev/null || echo "    [WARN] pipx install $1 failed"
+  fi
+  echo "    $1: $(as_user pipx list --short 2>/dev/null | grep "^$1 " || echo 'not installed')"
+}
+
+install_pio() {
+  echo ">>> [harness] PlatformIO (pipx) and its udev rules..."
+  pipx_tool platformio
+  # PlatformIO's rules give USB serial boards (CP210x, CH340, ESP USB-JTAG...)
+  # the right permissions when they're plugged in or passed through to this VM.
+  if curl -fsSL -m 30 https://raw.githubusercontent.com/platformio/platformio-core/develop/platformio/assets/system/99-platformio-udev.rules \
+       -o /etc/udev/rules.d/99-platformio-udev.rules.new; then
+    mv /etc/udev/rules.d/99-platformio-udev.rules.new /etc/udev/rules.d/99-platformio-udev.rules
+    udevadm control --reload-rules 2>/dev/null || true
+  else
+    rm -f /etc/udev/rules.d/99-platformio-udev.rules.new
+    echo "    [WARN] could not download PlatformIO's udev rules"
+  fi
+}
+
+case "$MODE" in
+  bench)
+    if [ -n "$NEWBENCH" ] && ! [[ "$NEWBENCH" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ ]]; then
+      echo "agentic-harness: '$NEWBENCH' isn't an IP address or host name" >&2; exit 1
+    fi
+    HARNESS_BENCH="$NEWBENCH"
+    write_conf
+    set_bench
+    echo ">>> [harness] Open a new terminal (and restart Claude Code) to pick up the new address." ;;
+  update)
+    sync_repo && copy_skills || true
+    pipx_tool esptool
+    if [ "$HARNESS_PIO" = yes ]; then pipx_tool platformio; fi ;;
+  setup)
+    for g in dialout plugdev; do getent group "$g" >/dev/null && usermod -aG "$g" "$u"; done
+    apt_prereqs
+    sync_repo
+    copy_skills
+    set_bench
+    pipx_tool esptool
+    if [ "$HARNESS_IDF" = yes ]; then install_idf || echo "    [WARN] ESP-IDF setup failed"; fi
+    if [ "$HARNESS_PIO" = yes ]; then install_pio || echo "    [WARN] PlatformIO setup failed"; fi
+    echo ">>> [harness] Done. Log out and back in for the dialout group (USB serial)." ;;
+esac
+HARNESS
+chmod 755 /usr/local/bin/agentic-harness
+if [ "${AGENTIC_HARNESS:-no}" = yes ]; then
+  echo ">>> Setting up the Embedded AI Harness for $AGENTIC_PRIMARY..."
+  mkdir -p /etc/agentic
+  ( umask 022
+    { echo "# Embedded AI Harness settings, read by agentic-harness."
+      echo "# Change the bench with: sudo agentic-harness --bench IP"
+      printf 'HARNESS_REPO=%q\n' "$AGENTIC_HARNESS_REPO"
+      printf 'HARNESS_BENCH=%q\n' "$AGENTIC_HARNESS_BENCH"
+      printf 'HARNESS_IDF=%q\n' "$AGENTIC_HARNESS_IDF"
+      printf 'HARNESS_IDF_VERSION=%q\n' "$AGENTIC_HARNESS_IDF_VERSION"
+      printf 'HARNESS_IDF_TARGETS=%q\n' "$AGENTIC_HARNESS_IDF_TARGETS"
+      printf 'HARNESS_PIO=%q\n' "$AGENTIC_HARNESS_PIO"
+    } > /etc/agentic/harness.conf )
+  /usr/local/bin/agentic-harness || echo "    [WARN] Embedded AI Harness setup didn't finish; rerun: sudo agentic-harness"
+fi
+
 # code-server is not installed — CloudCLI UI (below) already provides a file
 # explorer/editor, and Claude Desktop's Code tab covers the desktop.
 
@@ -2230,6 +2527,24 @@ if [ "$AGENTIC_DESKTOP" = yes ]; then
   note "Cowork: hardware virtualization on (/dev/kvm; else enable VT-x/AMD-V in BIOS)" "test -e /dev/kvm"
   note "Cowork: /dev/vhost-vsock present (else: sudo modprobe vhost_vsock)" "test -e /dev/vhost-vsock"
 fi
+# Embedded AI Harness (only when it was set up).
+if [ -f /etc/agentic/harness.conf ] && [ -n "$AGENTIC_PRIMARY" ]; then
+  HARNESS_BENCH="" HARNESS_IDF="no" HARNESS_PIO="no"
+  source /etc/agentic/harness.conf
+  hh="$(getent passwd "$AGENTIC_PRIMARY" | cut -d: -f6)"
+  check "harness: repo cloned (~/Embedded-AI-Harness)" "test -d '$hh/Embedded-AI-Harness/.git'"
+  check "harness: skills installed"   "test -s '$hh/.claude/skills/.agentic-harness-skills'"
+  check "harness: esptool installed"  "test -x '$hh/.local/bin/esptool' || test -x '$hh/.local/bin/esptool.py'"
+  [ "$HARNESS_IDF" = yes ] && check "harness: ESP-IDF in /opt/esp-idf" "test -f /opt/esp-idf/export.sh && test -d '$hh/.espressif'"
+  [ "$HARNESS_PIO" = yes ] && check "harness: PlatformIO installed" "test -x '$hh/.local/bin/pio'"
+  note "harness: $AGENTIC_PRIMARY in dialout group (USB serial)" "id -nG '$AGENTIC_PRIMARY' | grep -qw dialout"
+  if [ -n "$HARNESS_BENCH" ]; then
+    note "harness: testbench MCP server registered" "grep -q '\"testbench\"' '$hh/.claude.json'"
+    note "harness: bench answers at http://$HARNESS_BENCH:8080" "curl -fsS -m 5 'http://$HARNESS_BENCH:8080/api/devices'"
+  else
+    note "harness: bench address set (sudo agentic-harness --bench IP)" "false"
+  fi
+fi
 # Machine health: swap and memory
 note "swap active"                  "swapon --noheadings | grep -q ."
 note "over 1 GB memory available"   "[ \$(awk '/MemAvailable/{print \$2}' /proc/meminfo) -gt 1048576 ]"
@@ -2379,6 +2694,11 @@ for u in $AGENTIC_USERS; do
   done
   echo "    $u: Claude Code $(as_user "$u" claude --version 2>/dev/null || echo 'version unknown')"
 done
+# Embedded AI Harness (if set up): pull the repo, refresh its skills, upgrade
+# PlatformIO and esptool. ESP-IDF stays at its pinned version.
+if [ -f /etc/agentic/harness.conf ] && [ -x /usr/local/bin/agentic-harness ]; then
+  /usr/local/bin/agentic-harness --update || echo "    [WARN] Embedded AI Harness update failed"
+fi
 
 echo ">>> [5/6] CloudCLI UI (claudecodeui)..."
 npm install -g --no-fund --no-audit --loglevel=error @cloudcli-ai/cloudcli@latest || echo "    [WARN] CloudCLI UI update failed"
@@ -2499,6 +2819,13 @@ PROVISION_EOF
       printf 'AGENTIC_TZ=%q\n' "$CT_TZ"
       printf 'AGENTIC_DESKTOP=%q\n' "$CT_DESKTOP"
       printf 'AGENTIC_FIX_NOPASSWD=%q\n' "$CT_FIX_NOPASSWD"
+      printf 'AGENTIC_HARNESS=%q\n' "$CT_HARNESS"
+      printf 'AGENTIC_HARNESS_REPO=%q\n' "$CT_HARNESS_REPO"
+      printf 'AGENTIC_HARNESS_BENCH=%q\n' "$CT_HARNESS_BENCH"
+      printf 'AGENTIC_HARNESS_IDF=%q\n' "$CT_HARNESS_IDF"
+      printf 'AGENTIC_HARNESS_IDF_VERSION=%q\n' "$CT_HARNESS_IDF_VERSION"
+      printf 'AGENTIC_HARNESS_IDF_TARGETS=%q\n' "$CT_HARNESS_IDF_TARGETS"
+      printf 'AGENTIC_HARNESS_PIO=%q\n' "$CT_HARNESS_PIO"
       printf 'AGENTIC_OS=%q\n' "$HOST_OS"
     } > /root/agentic-provision.env
     {
@@ -2544,6 +2871,9 @@ Log in as __USER__, then run `claude` (the shell auto-cd's to `/project`).
 ## Claude Desktop & Cowork
 __DESKTOP__
 
+## Embedded AI Harness
+__HARNESS__
+
 ## Update & health
 - `sudo agentic-update` — one coordinated pass: OS (incl. Claude Desktop, QEMU) → npm tools → Rust → Claude Code → Web UI → health check
 - `sudo agentic-doctor` — the health check on its own (also Cowork's KVM/QEMU/vsock requirements)
@@ -2584,6 +2914,16 @@ EOF
   notes=${notes//__USER__/$CT_PRIMARY_USER}
   notes=${notes//__TZ__/$CT_TZ}
   notes=${notes//__DESKTOP__/$desk}
+  local harn
+  if [[ "$CT_HARNESS" == yes ]]; then
+    harn="Repo: \`~/Embedded-AI-Harness\` ($CT_HARNESS_REPO). Its skills are in \`~/.claude/skills\` (\`/define\`, \`/harness\`, \`/commission\`, \`/build\` and the testbench skills). Testbench: ${CT_HARNESS_BENCH:-not set yet}; change it with \`sudo agentic-harness --bench IP\`, which also sets \`\$BENCH\` and the \`testbench\` MCP server (\`claude mcp list\`). The VM must reach the bench on ports 8080 and 4001+ (allow them in pfSense if it sits between). Firmware CI needs \`gh auth login\`."
+    [[ "$CT_HARNESS_IDF" == yes ]] && harn+=" Local ESP-IDF $CT_HARNESS_IDF_VERSION in \`/opt/esp-idf\`: run \`get_idf\` in a new shell, then \`idf.py build\`."
+    [[ "$CT_HARNESS_PIO" == yes ]] && harn+=" PlatformIO: \`pio run\`."
+    harn+=" Weekly updates pull the repo, refresh the skills and upgrade PlatformIO and esptool; ESP-IDF stays pinned. Repair: \`sudo agentic-harness\`."
+  else
+    harn="Not set up. Re-run this script and answer Y to the Embedded AI Harness question."
+  fi
+  notes=${notes//__HARNESS__/$harn}
 
   # The card goes to /etc/agentic (root's copy) and, owned by the user, into
   # their home folder.
@@ -2644,6 +2984,11 @@ print_summary() {
   fi
   echo ""
   echo -e "  ${BOLD}Verify plugins:${NC} ${CYAN}claude plugin list${NC}    ${BOLD}Health:${NC} ${CYAN}sudo agentic-doctor${NC}"
+  if [[ "$CT_HARNESS" == yes ]]; then
+    echo -e "  ${BOLD}Harness:${NC}   repo in ~$CT_USER/Embedded-AI-Harness; check the bench with ${CYAN}claude mcp list${NC}"
+    [[ -n "$CT_HARNESS_BENCH" ]] || echo -e "    ${YELLOW}Set the testbench address:${NC} ${CYAN}sudo agentic-harness --bench IP${NC}"
+    echo -e "    Firmware CI needs ${CYAN}gh auth login${NC} as $CT_USER. Log out and back in for USB serial (dialout)."
+  fi
   echo ""
   echo -e "  ${BOLD}Installed:${NC}"
   echo "    • Claude Code (native)      • Node.js (latest LTS)"
@@ -2653,6 +2998,7 @@ print_summary() {
   echo "    • ripgrep, fzf, fd          • PostgreSQL & Redis CLI"
   echo "    • CloudCLI UI (port 3001)"
   [[ "$CT_DESKTOP" == yes ]] && echo "    • Claude Desktop (Linux beta: Chat + Code + Cowork, with QEMU/KVM)"
+  [[ "$CT_HARNESS" == yes ]] && echo "    • Embedded AI Harness: skills, testbench MCP, esptool$([[ $CT_HARNESS_IDF == yes ]] && echo ", ESP-IDF $CT_HARNESS_IDF_VERSION")$([[ $CT_HARNESS_PIO == yes ]] && echo ", PlatformIO")"
   echo ""
   echo -e "  ${BOLD}Permissions:${NC} Auto mode (classifier-guarded) + deny floor for secrets and sudo/su"
   echo -e "  ${BOLD}Config:${NC}      ~/.claude/settings.json (template in /usr/local/share/agentic)"
@@ -2746,7 +3092,10 @@ uninstall() {
   echo "the weekly update, /etc/agentic, /usr/local/share/agentic, the root 'claude' stub, the"
   echo "SSH and apt drop-ins, the shell block in .bashrc and the npm install-script setting."
   echo ""
-  local RM_TOOLS=no RM_APT=no RM_DATA=no RM_SSH=no RM_KEYS=no
+  local RM_TOOLS=no RM_APT=no RM_DATA=no RM_SSH=no RM_KEYS=no RM_HARNESS=no
+  if [[ -f /etc/agentic/harness.conf ]]; then
+    uninstall_yes "Remove the Embedded AI Harness (the testbench MCP entry, its skills in ~/.claude/skills, ~/Embedded-AI-Harness with any changes you made in it, ESP-IDF in /opt/esp-idf and ~/.espressif, PlatformIO and ~/.platformio, esptool, PlatformIO's udev rules)?" n && RM_HARNESS=yes
+  fi
   uninstall_yes "Remove the dev toolchains it installed (Go, Rust, gopls, rust-analyzer, the global npm tools, Playwright and its browsers)?" y && RM_TOOLS=yes
   uninstall_yes "Remove the apt software it added (Node.js and the NodeSource repo, gh and its repo, Claude Desktop and its repo, clangd, Cowork's QEMU/KVM stack and the gnome-keyring it added; any of them that were installed before the first deploy stay)? Other software you installed may use them." n && RM_APT=yes
   if [[ -n "$AGENTIC_USERS" ]]; then
@@ -2790,7 +3139,36 @@ uninstall() {
 
   echo ">>> Tools, settings and drop-ins..."
   rm -f /usr/local/bin/agentic-setup-user /usr/local/bin/agentic-update \
-        /usr/local/bin/agentic-doctor /usr/local/bin/agentic-errorlog
+        /usr/local/bin/agentic-doctor /usr/local/bin/agentic-errorlog /usr/local/bin/agentic-harness
+  if [[ "$RM_HARNESS" == yes ]]; then
+    echo ">>> Embedded AI Harness..."
+    for u in $AGENTIC_USERS; do
+      id "$u" >/dev/null 2>&1 || continue
+      h="$(getent passwd "$u" | cut -d: -f6)"
+      # As the user, with their own PATH, so pipx and claude find their installs.
+      as_claude_user env HOME="$h" PATH="$h/.local/bin:/usr/bin:/bin" bash -c '
+        h="$1"
+        claude mcp remove testbench --scope user >/dev/null 2>&1 || true
+        if [ -f "$h/.claude/skills/.agentic-harness-skills" ]; then
+          while read -r n; do
+            case "$n" in ""|*/*|.*) continue ;; esac
+            rm -rf "$h/.claude/skills/$n"
+          done < "$h/.claude/skills/.agentic-harness-skills"
+          rm -f "$h/.claude/skills/.agentic-harness-skills"
+        fi
+        pipx uninstall platformio >/dev/null 2>&1 || true
+        pipx uninstall esptool >/dev/null 2>&1 || true
+        rm -rf "$h/Embedded-AI-Harness" "$h/.espressif" "$h/.platformio" "$h/.config/agentic-harness.env"
+        f="$h/.bashrc"
+        if [ -f "$f" ] && [ ! -L "$f" ] && grep -qF "# Embedded AI Harness" "$f"; then
+          grep -vF "agentic-harness.env  # Embedded AI Harness" "$f" > "$f.agentic-new" && cat "$f.agentic-new" > "$f"
+          rm -f "$f.agentic-new"
+        fi' sh "$h" || warn "Some of the harness files for $u weren't removed."
+    done
+    rm -rf /opt/esp-idf
+    rm -f /etc/udev/rules.d/99-platformio-udev.rules
+    udevadm control --reload-rules 2>/dev/null || true
+  fi
   # The root 'claude' stub, only if it's ours (it points root at the user).
   if grep -qs 'not run as root on this box' /usr/local/bin/claude; then rm -f /usr/local/bin/claude; fi
   # Read what the deploy saved before /etc/agentic goes: the main sshd_config's

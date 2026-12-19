@@ -22,6 +22,7 @@ One Lubuntu 26.04 machine per person, with Claude Code running as one normal use
 | Problem log | Agentic-Errors.txt on the user's desktop, only when something fails | the user |
 | Phone alerts (optional) | ntfy, set in /etc/agentic/ntfy.conf | root |
 | Notes card | /etc/agentic/README.md (copy in ~/CLAUDE-BOX.md) | root |
+| Embedded AI Harness (optional) | ~/Embedded-AI-Harness, its skills in ~/.claude/skills, `agentic-harness`; ESP-IDF in /opt/esp-idf (tools in ~/.espressif), PlatformIO and esptool in ~/.local | the user; `agentic-harness` is run with sudo |
 
 ## Before you run the script
 
@@ -82,7 +83,7 @@ When an update or health check hits a WARN or FAIL, an entry is appended to `Age
 
 | Task | Command | Notes |
 | --- | --- | --- |
-| Update everything now | `sudo agentic-update` | OS (incl. Claude Desktop and QEMU), npm and the global dev tools (including Playwright and gopls), Rust, Claude Code and the web UI, then a health check |
+| Update everything now | `sudo agentic-update` | OS (incl. Claude Desktop and QEMU), npm and the global dev tools (including Playwright and gopls), Rust, Claude Code and the web UI, the Embedded AI Harness if set up, then a health check |
 | Health check | `sudo agentic-doctor` | Exit 0 means healthy; includes Cowork's KVM, QEMU and vsock checks, and warns if sudo stops asking for a password |
 | Check for problems | `cat ~/Desktop/Agentic-Errors.txt` | Only exists after a WARN or FAIL; delete it when dealt with |
 | Test phone alerts | `sudo agentic-errorlog --test-ntfy` | Only if ntfy is set up; see the next section |
@@ -92,6 +93,32 @@ When an update or health check hits a WARN or FAIL, an entry is appended to `Age
 | Install logs | `/var/log/agentic-deploy/`, `/var/log/agentic-provision.log` | The provision log includes a trace of every command |
 
 A new kernel from an update only takes effect after a reboot; the update log says when one is needed. Back up /project and ~/.claude regularly. On a Proxmox VM, take a snapshot before big changes (`qm snapshot <vmid> before-change`).
+
+## Embedded AI Harness (optional)
+
+The [Embedded AI Harness](https://github.com/SensorsIot/Embedded-AI-Harness) lets Claude write ESP32 firmware, flash it to boards on a Raspberry Pi testbench and test it until the tests pass. Answer yes to *Set up the Embedded AI Harness?* and the script asks:
+
+- **The repo to clone**: the original, or your fork. It goes to `~/Embedded-AI-Harness`, and its skills (`/define`, `/harness`, `/commission`, `/build` and the testbench skills) are copied to `~/.claude/skills`.
+- **The testbench's IP address.** It becomes `$BENCH` and `$SERIAL_PI` in your shells (from `~/.config/agentic-harness.env`), and the `testbench` MCP server is registered with Claude Code at `http://IP:8080`. Leave it blank to set it later.
+- **Local builds**: ESP-IDF, PlatformIO, both or none. The harness normally builds firmware in GitHub Actions; local builds are for when you build here.
+  - ESP-IDF goes to `/opt/esp-idf`, where the harness's `esp-idf-handling` skill looks, with its tools in `~/.espressif` (about 3 GB). Pick the same version as your CI's `esp_idf_version` (v6.0.2 by default) and the chips you use. Run `get_idf` in a new terminal, then `idf.py build`.
+  - PlatformIO is installed with pipx, plus PlatformIO's udev rules for USB boards. It downloads its ESP32 platform (about 1.5 GB) on the first build.
+
+esptool is always installed (with pipx), and you're added to the `dialout` and `plugdev` groups for USB serial; log out and back in once.
+
+| Task | Command |
+| --- | --- |
+| Change the testbench address | `sudo agentic-harness --bench 10.100.100.50` (`--bench ""` removes the MCP server), then open a new terminal and restart Claude Code |
+| Check the MCP server | `claude mcp list` (look for `testbench … Connected`) |
+| Repair or finish the setup | `sudo agentic-harness` |
+| Update the repo, skills, PlatformIO and esptool | `sudo agentic-harness --update` (the weekly update runs it; ESP-IDF stays at its version) |
+
+Two more things the harness needs:
+
+- **GitHub:** run `gh auth login` as your user. CI builds the firmware, and the loop downloads it with `gh run download`.
+- **Network:** the machine must reach the bench on port 8080 (HTTP API) and ports 4001 and up (serial over RFC2217). Behind pfSense, allow these from the LAN to the bench. The harness's discovery script only probes its own subnet, so on another subnet give the bench's IP.
+
+`agentic-doctor` checks the clone, the skills, esptool, the toolchains you chose, the dialout group and whether the bench answers.
 
 ## Phone alerts with ntfy (optional)
 
@@ -160,6 +187,7 @@ Run `sudo bash Claude_Code_Lubuntu_Deployer.sh --uninstall`. It asks its questio
 | Go, Rust, gopls, rust-analyzer, the global npm tools, Playwright and its browsers | Asked; the default is yes |
 | Node.js, gh, Claude Desktop, clangd, Cowork's QEMU/KVM stack, the gnome-keyring packages the script added, and their apt repositories | Asked; the default is no, because other software may use them. Packages that were already installed before the first deploy are kept (on a box deployed before the script noted this, gnome-keyring is always kept) |
 | The Claude user's Claude data (~/.claude, the claude install, ~/.cloudcli, the notes card, Agentic-Errors.txt) | Asked; the default is no. Deleting it signs Claude out and removes its settings, plugins and history |
+| The Embedded AI Harness: the `testbench` MCP entry, its skills, ~/Embedded-AI-Harness (with any changes you made there), ESP-IDF (/opt/esp-idf, ~/.espressif), PlatformIO (~/.platformio), esptool, PlatformIO's udev rules | Asked when it was set up; the default is no. The `agentic-harness` tool and its settings always go |
 | SSH, if it was off before the first deploy (the script turned it on; Lubuntu doesn't ship an SSH server) | Asked; the default is no, so SSH stays on. Turning it off stops new SSH logins, including yours if you're running the uninstall over SSH. A box deployed before the script noted SSH's state keeps SSH on |
 | The SSH key you gave at deploy, in root's and the user's authorized_keys | Asked when the deploy added one; the default is no, so the key keeps working |
 | The user account, /project, root's password, hostname, timezone, the SSH server package, base packages, group memberships and the sudoers edits | Kept. The sudoers backups stay in `/root/*.agentic-bak` |
